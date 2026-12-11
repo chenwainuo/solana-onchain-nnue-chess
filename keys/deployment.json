@@ -1,0 +1,11 @@
+{
+  "rpcUrl": "https://api.devnet.solana.com",
+  "programId": "AZDcPd9vMa1WUqTZP6coF9dZDUxizYQhyRNKPFnWMM9Q",
+  "weightsPubkey": "63qXRzN628eY74DD54gZDYwkkNyX3ETxyjhJ5ekbQJB9",
+  "deployerPubkey": "73At4QTcR8qW8GDgAU3eSjXdjUPg8DsBDmT1ZJ6zwcz9",
+  "weightsBytes": 197424,
+  "weightsRentSol": 0.5086964,
+  "uploadTransactionsSentThisRun": 203,
+  "uploadSeconds": 118.1,
+  "finalizeSignature": "25nPbF1AVq2qknzbbHRcdypbKvqZXZpYNLnwN1Tv3NwcMrgGGGaqsLyKXuSCks4y6dkNjojYeBDpd5JGQw6m15ev"
+}

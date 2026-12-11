@@ -1,0 +1,18 @@
+# Private keypairs (NEVER commit!)
+keys/*.json
+!keys/deployment.json
+**/*-keypair.json
+
+# Rust & SBF build artifacts
+program/target/
+arena/target/
+
+# Node dependencies & Vercel local cache
+**/node_modules/
+**/.vercel/
+
+# Large intermediate training datasets & raw recordings
+weights/akimbo_teacher.bin
+weights/legal_positions.bin
+web/recordings_tmp/
+web/public/demo.mp4

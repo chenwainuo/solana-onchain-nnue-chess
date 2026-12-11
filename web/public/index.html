@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Solana NNUE Chess — 100% On-Chain SVM Inference (Sign-Once UX)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="demo-cursor"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">♞</div>
+      <div>
+        <span class="brand-title">SOLANA NNUE CHESS</span>
+        <span class="brand-sub">100% On-Chain Zero-Copy sBPF Neural Inference</span>
+      </div>
+      <span class="pill devnet"><span class="dot"></span>DEVNET LIVE</span>
+      <span class="pill elo-badge" id="elo-pill">NNUE (768→128)×2→1 SCReLU</span>
+    </div>
+
+    <div class="top-actions">
+      <a
+        href="https://faucet.solana.com/"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="btn btn-faucet"
+        id="btn-faucet"
+        title="Copy wallet address & open https://faucet.solana.com/"
+      >
+        💧 Devnet SOL Faucet
+      </a>
+      <div class="session-pill" id="session-pill">Session Key: Inactive</div>
+      <button class="btn btn-wallet" id="btn-connect-wallet">Connect Wallet</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- LEFT PANEL: Session Delegation & SVM Compute Telemetry -->
+    <section class="panel">
+      <div class="card-title">
+        <span>Sign-Once Session Delegation</span>
+        <span id="popup-counter" style="color: var(--sol-green)">0 Popups</span>
+      </div>
+
+      <div class="subcard">
+        <div class="kv-row">
+          <span class="kv-label">Owner Wallet</span>
+          <span class="kv-val" id="kv-owner">Not Connected</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">SOL Balance</span>
+          <span class="kv-val green" id="kv-balance">—</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">Scoped Session Key</span>
+          <span class="kv-val purple" id="kv-session">None</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">Game PDA Account</span>
+          <span class="kv-val" id="kv-game">None</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">Refund Security Lock</span>
+          <span class="kv-val green">Owner-Only Enforced</span>
+        </div>
+      </div>
+
+      <div class="card-title" style="margin-top: 4px">
+        <span>SVM Compute Unit Meter</span>
+        <span id="cu-pct" style="color: var(--sol-cyan)">0%</span>
+      </div>
+
+      <div class="subcard">
+        <div class="kv-row">
+          <span class="kv-label">Last Move CUs</span>
+          <span class="kv-val" id="kv-cus">0 / 1,400,000</span>
+        </div>
+        <div class="cu-bar-wrap">
+          <div class="cu-bar-fill" id="cu-bar-fill"></div>
+        </div>
+
+        <div class="stat-grid" style="margin-top: 4px">
+          <div class="stat-box">
+            <div class="lbl">Search Depth</div>
+            <div class="num" id="st-depth">—</div>
+          </div>
+          <div class="stat-box">
+            <div class="lbl">NNUE Nodes</div>
+            <div class="num" id="st-nodes">—</div>
+          </div>
+          <div class="stat-box">
+            <div class="lbl">CUs / Node</div>
+            <div class="num" id="st-cupn">—</div>
+          </div>
+          <div class="stat-box">
+            <div class="lbl">NNUE Eval</div>
+            <div class="num" id="st-eval">0.00</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card-title" style="margin-top: 4px">
+        <span>On-Chain Model Architecture</span>
+      </div>
+      <div class="subcard">
+        <div class="kv-row">
+          <span class="kv-label">Program ID</span>
+          <span class="kv-val" id="kv-program">Loading...</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">Weights PDA (193 KB)</span>
+          <span class="kv-val" id="kv-weights">Loading...</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">SIMD Optimization</span>
+          <span class="kv-val green">64-bit SWAR (4×i16)</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- CENTER STAGE: Eval Bar + SVG Chessboard -->
+    <section class="center-stage">
+      <div class="player-strip">
+        <div class="player-id">
+          <div class="avatar ai">AI</div>
+          <div>
+            <div style="font-size: 13.5px; font-weight: 800">Solana sBPF NNUE Bot (Black)</div>
+            <div style="font-size: 11px; color: var(--text-muted)">100% On-Chain Inference • Zero Off-Chain Servers</div>
+          </div>
+        </div>
+        <span class="pill" id="ai-tag">1 Tx = Both Moves</span>
+      </div>
+
+      <div class="board-frame">
+        <div class="eval-bar" title="On-Chain NNUE Evaluation">
+          <div class="eval-white-fill" id="eval-white-fill"></div>
+          <div class="eval-label" id="eval-bar-label">0.0</div>
+        </div>
+
+        <div class="board-wrap">
+          <div class="thinking-overlay" id="thinking-overlay">
+            <div class="spinner"></div>
+            <span id="thinking-text">Executing NNUE Inference on Solana Devnet...</span>
+          </div>
+          <div class="board" id="chessboard"></div>
+        </div>
+      </div>
+
+      <div class="player-strip">
+        <div class="player-id">
+          <div class="avatar human">YOU</div>
+          <div>
+            <div style="font-size: 13.5px; font-weight: 800" id="human-title">Challenger (White)</div>
+            <div style="font-size: 11px; color: var(--text-muted)" id="human-sub">Connect wallet & sign once to play</div>
+          </div>
+        </div>
+        <span class="pill devnet" id="turn-pill">Waiting to Start</span>
+      </div>
+    </section>
+
+    <!-- RIGHT PANEL: Controls, Move History & Live Devnet Tx Feed -->
+    <section class="panel">
+      <div class="status-banner" id="status-banner">
+        <span id="status-text">1. Connect Wallet to Begin</span>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 8px" id="start-controls">
+        <button class="btn btn-primary" id="btn-start-game" disabled>
+          ⚡ Play vs Bot (Sign Once)
+        </button>
+        <button class="btn btn-secondary" id="btn-bot-vs-bot" disabled style="border-color: rgba(153, 69, 255, 0.45); background: rgba(153, 69, 255, 0.14); color: #ebd9ff; font-weight: 800">
+          🤖 Bot vs Bot Demo (Sign Once)
+        </button>
+      </div>
+      <div style="display: flex; gap: 8px">
+        <button class="btn btn-danger" id="btn-end-game" style="display: none">
+          Stop / End Match & Sweep Rent (0 Popups)
+        </button>
+      </div>
+
+      <div class="card-title">
+        <span>Move History (Algebraic)</span>
+        <span id="ply-counter">0 Plies</span>
+      </div>
+      <div class="moves-scroll" id="moves-list">
+        <div style="color: var(--text-muted); font-size: 11.5px; padding: 6px">No moves yet.</div>
+      </div>
+
+      <div class="card-title">
+        <span>Live Solana Devnet Transactions</span>
+        <span style="color: var(--sol-green)" id="tx-count">0 Txs</span>
+      </div>
+      <div class="tx-feed" id="tx-feed">
+        <div style="color: var(--text-muted); font-size: 11.5px; padding: 6px">
+          Transactions confirmed on Solana Devnet will stream here in real time.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL 1: Wallet Connect -->
+  <div class="modal-backdrop" id="modal-wallet">
+    <div class="modal">
+      <div class="modal-header">
+        <span class="modal-title">Connect Solana Wallet</span>
+        <span class="pill devnet">Devnet</span>
+      </div>
+      <div style="font-size: 12.5px; color: var(--text-muted)">
+        Select your Solana wallet to authenticate and delegate a temporary move-only session key.
+      </div>
+      <div class="wallet-opt" id="opt-burner" style="border-color: rgba(20, 241, 149, 0.45); background: rgba(20, 241, 149, 0.08)">
+        <div style="display: flex; align-items: center; gap: 12px">
+          <div class="avatar" style="background: linear-gradient(135deg,#14f195,#00d1ff); color: #05130f">⚡</div>
+          <div>
+            <div style="font-weight: 800; font-size: 14px">Pre-Funded Demo Wallet (2.5 SOL)</div>
+            <div style="font-size: 11px; color: var(--text-muted)" id="modal-burner-addr">HV6B7K...x5uE • Ready to play instantly!</div>
+          </div>
+        </div>
+        <span class="pill devnet">2.5 SOL Ready</span>
+      </div>
+      <div class="wallet-opt" id="opt-phantom">
+        <div style="display: flex; align-items: center; gap: 12px">
+          <div class="avatar" style="background: #ab9ff2; color: #191530">👻</div>
+          <div>
+            <div style="font-weight: 800; font-size: 14px" id="opt-phantom-title">Phantom / Browser Wallet</div>
+            <div style="font-size: 11px; color: var(--text-muted)" id="modal-wallet-addr">Connect your own injected Solana wallet</div>
+          </div>
+        </div>
+        <span class="pill elo-badge" id="opt-phantom-badge">Extension</span>
+      </div>
+      <a
+        href="https://faucet.solana.com/"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="btn btn-secondary"
+        id="modal-faucet-link"
+        style="text-decoration: none; font-size: 12px"
+      >
+        💧 Need Devnet SOL? Open faucet.solana.com ↗
+      </a>
+    </div>
+  </div>
+
+  <!-- MODAL 2: Single-Signature Session Key Approval -->
+  <div class="modal-backdrop" id="modal-approve">
+    <div class="modal">
+      <div class="modal-header">
+        <span class="modal-title">Approve Transaction (1 of 1)</span>
+        <span class="pill elo-badge">Only Popup!</span>
+      </div>
+      <div style="font-size: 12.5px; color: var(--text-muted)">
+        Signing once authorizes an ephemeral browser <b>Session Key</b> to submit chess moves with <b>zero further popups</b>.
+      </div>
+      <div class="ix-box">
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">1. Create Game PDA (1,040 B)</span>
+          <span style="color: var(--sol-green); font-family: monospace">0.00301 SOL (Refundable)</span>
+        </div>
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">2. Session Gas Float (~200 moves)</span>
+          <span style="color: var(--sol-cyan); font-family: monospace">0.00100 SOL (Swept Back)</span>
+        </div>
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">3. Delegate Move-Only Key</span>
+          <span style="font-family: monospace" id="approve-session-pk">...</span>
+        </div>
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">4. Withdrawal Lock</span>
+          <span style="color: var(--sol-green); font-weight: 700">Strictly Owner Wallet</span>
+        </div>
+      </div>
+      <button class="btn btn-primary" id="btn-confirm-approve">
+        ✍️ Approve & Sign Once on Devnet
+      </button>
+    </div>
+  </div>
+
+  <!-- MODAL 3: End Game & Rent Sweep Receipt -->
+  <div class="modal-backdrop" id="modal-summary">
+    <div class="modal">
+      <div class="modal-header">
+        <span class="modal-title" id="sum-title">Match Complete!</span>
+        <span class="pill devnet">Rent Refunded</span>
+      </div>
+      <div style="font-size: 12.5px; color: var(--text-muted)" id="sum-subtitle">
+        Your ephemeral Session Key closed the Game PDA and swept 100% of rent + unused gas back to your main wallet with 0 popups.
+      </div>
+      <div class="ix-box">
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">Match Outcome</span>
+          <span style="font-weight: 800; color: var(--sol-green)" id="sum-outcome">—</span>
+        </div>
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">Total Wallet Signatures</span>
+          <span style="font-weight: 800; color: #d6b4ff">1 Signature Total</span>
+        </div>
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">On-Chain Moves Executed</span>
+          <span style="font-family: monospace" id="sum-plies">—</span>
+        </div>
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">Rent + Gas Float Returned</span>
+          <span style="color: var(--sol-green); font-family: monospace" id="sum-refund">+0.00397 SOL</span>
+        </div>
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">Net Cost of Entire Match</span>
+          <span style="color: var(--sol-cyan); font-family: monospace; font-weight: 800" id="sum-netcost">0.000040 SOL</span>
+        </div>
+        <div class="ix-line">
+          <span style="color: var(--text-muted)">Refund Devnet Tx</span>
+          <span style="font-family: monospace; font-size: 11px" id="sum-tx">—</span>
+        </div>
+      </div>
+      <button class="btn btn-primary" id="btn-close-summary">Play Another Match</button>
+    </div>
+  </div>
+
+  <div id="toast-banner" class="toast-banner"></div>
+  <script src="/solana-web3.min.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

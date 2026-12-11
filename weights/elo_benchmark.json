@@ -1,0 +1,16 @@
+{
+  "estimated_uci_elo": 1046,
+  "ci95": 170,
+  "cu_budget": 1140000,
+  "games_total": 160,
+  "matches": [
+    {"opponent": "Random Legal Mover", "anchor_elo": null, "wins": 20, "draws": 0, "losses": 0, "score_pct": 100.0, "avg_depth": 1.87, "avg_nodes": 206.6, "sample_win": "(SolanaBot=White WON): e2e4 e7e5 g1f3 b8c6 b1c3 f8b4 f1c4 g8f6 d2d4 b4d6 d4e5 a8b8 e5d6 b7b5 c4b3 d8e7 d6e7 b8a8 h1f1 h7h6 b3f7 e8f7 c1e3 h8g8 f3d4 b5b4 d4c6 h6h5 c6e5 f7e6 e7e8q g8e8 c3d5 h5h4 d5f6 e8d8 d1d5 e6f6 a1d1 c7c6 d5d6"},
+    {"opponent": "Greedy Material+PST (1-Ply)", "anchor_elo": null, "wins": 20, "draws": 0, "losses": 0, "score_pct": 100.0, "avg_depth": 2.04, "avg_nodes": 212.1, "sample_win": "(SolanaBot=White WON): e2e4 e7e5 g1f3 b8c6 b1c3 g8e7 d2d4 c6d4 f3e5 d4c2 d1c2 a7a5 c1e3 f7f5 e4f5 e7f5 c2f5 f8c5 f5f7"},
+    {"opponent": "Classical PeSTO Alpha-Beta (3-Ply)", "anchor_elo": null, "wins": 8, "draws": 5, "losses": 7, "score_pct": 52.5, "avg_depth": 1.95, "avg_nodes": 214.2, "sample_win": "(SolanaBot=Black WON): e2e4 c7c5 g1f3 d7d6 f1b5 b8c6 b1c3 e7e5 a2a4 g8f6 h2h4 h7h5 e1g1 a7a6 b5c6 b7c6 b2b3 c8g4 c1a3 d6d5 e4d5 c6d5 d2d4 c5d4 a3f8 d4c3 f8g7 h8g8 g7f6 d8f6 d1d5 g4f3 d5c5 g8g2 g1h1 f6h4"},
+    {"opponent": "Stockfish 14.1 (UCI_Elo 1350)", "anchor_elo": 1350, "wins": 2, "draws": 1, "losses": 17, "score_pct": 12.5, "avg_depth": 1.84, "avg_nodes": 208.7, "sample_win": ""},
+    {"opponent": "Stockfish 14.1 (UCI_Elo 1550)", "anchor_elo": 1550, "wins": 2, "draws": 0, "losses": 18, "score_pct": 10.0, "avg_depth": 1.77, "avg_nodes": 211.3, "sample_win": "(SolanaBot=Black WON): e2e4 e7e5 g1f3 b8c6 b1c3 g8f6 f1c4 d7d5 c4b5 d5e4 b5c6 b7c6 f3g5 c8g4 c3e2 d8d5 e2c3 g4d1 c3d5 c6d5 e1d1 h7h6 g5e6 f7e6 b2b4 a7a5 d2d4 e5d4 f2f4 a5b4 f4f5 e6f5 h1f1 g7g6 f1f4 f8g7 h2h3 e8g8 d1d2 f8e8 g2g4 f5g4 h3h4 a8d8 d2e2 d8d6 e2f2 h6h5 c1b2 f6d7 a1e1 d7b6 e1f1 g7f6 a2a4 b4a3 b2c1 a3a2 c1a3 d6c6 f2g1 f6g7 g1g2 e8e5 c2c3 c6c3 a3f8 d4d3 f4f7 e5f5 f1f5 g6f5 f8g7 c3c2 g2f1 c2c1 f1f2 g8f7 g7h8 f7g6 h8d4 g4g3 f2g2 b6d7 g2h3 c1b1 d4e3 a2a1q e3c1 a1g7 c1d2 d7e5 h3g3 g7f8 g3h3 f5f4 h3g2 f4f3 g2g3 f3f2 d2c1 f2f1r c1f4 f1f4 g3h2 f4h4 h2g2 f8f3"},
+    {"opponent": "Stockfish 14.1 (UCI_Elo 1750)", "anchor_elo": 1750, "wins": 0, "draws": 0, "losses": 20, "score_pct": 0.0, "avg_depth": 1.84, "avg_nodes": 204.1, "sample_win": ""},
+    {"opponent": "Stockfish 14.1 (UCI_Elo 1950)", "anchor_elo": 1950, "wins": 0, "draws": 0, "losses": 20, "score_pct": 0.0, "avg_depth": 1.71, "avg_nodes": 198.3, "sample_win": ""},
+    {"opponent": "Stockfish 14.1 (UCI_Elo 2150)", "anchor_elo": 2150, "wins": 0, "draws": 0, "losses": 20, "score_pct": 0.0, "avg_depth": 1.78, "avg_nodes": 196.3, "sample_win": ""}
+  ]
+}

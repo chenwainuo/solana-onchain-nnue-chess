@@ -1,0 +1,11 @@
+{
+  "architecture": "(768 -> 128)x2 -> 1 SCReLU",
+  "teacher": "jw1912/akimbo (3500+ Elo Bullet NNUE) on 140k legal game boards",
+  "qa": 255,
+  "qb": 64,
+  "scale": 400,
+  "output_bias": 1318,
+  "payload_bytes": 197376,
+  "account_bytes": 197424,
+  "payload_sha256": "35af80059ceba9ba53dfe0608abed32e57d94a333ddd0d2fe4115f86bd740006"
+}

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Solana NNUE Chess — 100% On-Chain SVM Inference (Sign-Once UX)</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -29,7 +29,8 @@
         id="btn-faucet"
         title="Copy wallet address & open https://faucet.solana.com/"
       >
-        💧 Devnet SOL Faucet
+        <span class="faucet-full-label">💧 Devnet SOL Faucet</span>
+        <span class="faucet-short-label">💧 Faucet</span>
       </a>
       <div class="session-pill" id="session-pill">Session Key: Inactive</div>
       <button class="btn btn-wallet" id="btn-connect-wallet">Connect Wallet</button>
@@ -38,7 +39,7 @@
 
   <main class="workspace">
     <!-- LEFT PANEL: Session Delegation & SVM Compute Telemetry -->
-    <section class="panel">
+    <section class="panel panel-telemetry">
       <div class="card-title">
         <span>Sign-Once Session Delegation</span>
         <span id="popup-counter" style="color: var(--sol-green)">0 Popups</span>
@@ -130,8 +131,8 @@
         <div class="player-id">
           <div class="avatar ai">AI</div>
           <div>
-            <div style="font-size: 13.5px; font-weight: 800">Solana sBPF NNUE Bot (Black)</div>
-            <div style="font-size: 11px; color: var(--text-muted)">100% On-Chain Inference • Zero Off-Chain Servers</div>
+            <div class="player-title" style="font-size: 13.5px; font-weight: 800">Solana sBPF NNUE Bot (Black)</div>
+            <div class="player-sub" style="font-size: 11px; color: var(--text-muted)">100% On-Chain Inference • Zero Off-Chain Servers</div>
           </div>
         </div>
         <span class="pill" id="ai-tag">1 Tx = Both Moves</span>
@@ -156,8 +157,8 @@
         <div class="player-id">
           <div class="avatar human">YOU</div>
           <div>
-            <div style="font-size: 13.5px; font-weight: 800" id="human-title">Challenger (White)</div>
-            <div style="font-size: 11px; color: var(--text-muted)" id="human-sub">Connect wallet & sign once to play</div>
+            <div class="player-title" style="font-size: 13.5px; font-weight: 800" id="human-title">Challenger (White)</div>
+            <div class="player-sub" style="font-size: 11px; color: var(--text-muted)" id="human-sub">Connect wallet & sign once to play</div>
           </div>
         </div>
         <span class="pill devnet" id="turn-pill">Waiting to Start</span>
@@ -165,7 +166,7 @@
     </section>
 
     <!-- RIGHT PANEL: Controls, Move History & Live Devnet Tx Feed -->
-    <section class="panel">
+    <section class="panel panel-controls">
       <div class="status-banner" id="status-banner">
         <span id="status-text">1. Connect Wallet to Begin</span>
       </div>
@@ -234,7 +235,10 @@
     <div class="modal">
       <div class="modal-header">
         <span class="modal-title">Connect Solana Wallet</span>
-        <span class="pill devnet">Devnet</span>
+        <div class="modal-header-right">
+          <span class="pill devnet">Devnet</span>
+          <button type="button" class="modal-close" data-close-modal="modal-wallet" aria-label="Close">✕</button>
+        </div>
       </div>
       <div style="font-size: 12.5px; color: var(--text-muted)">
         Select your Solana wallet to authenticate and delegate a temporary move-only session key.
@@ -277,7 +281,10 @@
     <div class="modal">
       <div class="modal-header">
         <span class="modal-title">Approve Transaction (1 of 1)</span>
-        <span class="pill elo-badge">Only Popup!</span>
+        <div class="modal-header-right">
+          <span class="pill elo-badge">Only Popup!</span>
+          <button type="button" class="modal-close" data-close-modal="modal-approve" aria-label="Close">✕</button>
+        </div>
       </div>
       <div style="font-size: 12.5px; color: var(--text-muted)">
         Signing once authorizes an ephemeral browser <b>Session Key</b> to submit chess moves with <b>zero further popups</b>.

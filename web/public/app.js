@@ -494,6 +494,110 @@ async function signAndSendMainWalletTx(tx, partialSigners = []) {
   return await confirmSigHttp(sig);
 }
 
+function setupBoardPointerDrag() {
+  const boardEl = document.getElementById("chessboard");
+  if (!boardEl || boardEl._dragWired) return;
+  boardEl._dragWired = true;
+
+  let dragState = null;
+
+  const clearDrag = () => {
+    if (!dragState) return;
+    if (dragState.ghostEl) dragState.ghostEl.remove();
+    boardEl.querySelectorAll(".drag-origin, .drag-hover").forEach((el) => {
+      el.classList.remove("drag-origin", "drag-hover");
+    });
+    boardEl.querySelectorAll(".temp-drag-ind").forEach((el) => el.remove());
+    dragState = null;
+  };
+
+  boardEl.addEventListener("pointerdown", (e) => {
+    if (!state.gameActive || state.gameMode !== "human" || state.busy) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    const sqEl = e.target.closest(".sq");
+    if (!sqEl) return;
+    const fromSq = Number(sqEl.dataset.sq);
+    const piece = state.board[fromSq];
+    if (!piece || piece !== piece.toUpperCase()) return;
+    const targets = state.legalMoves.filter((m) => m.from === fromSq);
+    if (targets.length === 0) return;
+
+    dragState = {
+      pointerId: e.pointerId,
+      fromSq,
+      originEl: sqEl,
+      piece,
+      targets: new Set(targets.map((m) => m.to)),
+      startX: e.clientX,
+      startY: e.clientY,
+      dragging: false,
+      ghostEl: null,
+      hoverEl: null,
+    };
+  });
+
+  window.addEventListener("pointermove", (e) => {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    const dx = e.clientX - dragState.startX;
+    const dy = e.clientY - dragState.startY;
+    if (!dragState.dragging && dx * dx + dy * dy > 64) {
+      dragState.dragging = true;
+      dragState.originEl.classList.add("drag-origin");
+      const ghost = document.createElement("div");
+      ghost.className = "drag-ghost";
+      ghost.innerHTML = PIECE_SVGS[dragState.piece];
+      document.body.appendChild(ghost);
+      dragState.ghostEl = ghost;
+
+      // Show legal target indicators in-place without destroying `.sq` nodes
+      dragState.targets.forEach((toSq) => {
+        const targetEl = boardEl.querySelector(`.sq[data-sq="${toSq}"]`);
+        if (targetEl && !targetEl.querySelector(".legal-dot, .legal-ring")) {
+          const ind = document.createElement("div");
+          ind.className = `${state.board[toSq] ? "legal-ring" : "legal-dot"} temp-drag-ind`;
+          targetEl.appendChild(ind);
+        }
+      });
+    }
+    if (dragState.dragging && dragState.ghostEl) {
+      dragState.ghostEl.style.left = `${e.clientX}px`;
+      dragState.ghostEl.style.top = `${e.clientY}px`;
+      const overSqEl = document.elementFromPoint(e.clientX, e.clientY)?.closest(".sq") || null;
+      if (dragState.hoverEl && dragState.hoverEl !== overSqEl) {
+        dragState.hoverEl.classList.remove("drag-hover");
+      }
+      if (overSqEl && dragState.targets.has(Number(overSqEl.dataset.sq))) {
+        overSqEl.classList.add("drag-hover");
+        dragState.hoverEl = overSqEl;
+      } else {
+        dragState.hoverEl = null;
+      }
+    }
+  });
+
+  const finishPointer = async (e) => {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    const wasDragging = dragState.dragging;
+    const fromSq = dragState.fromSq;
+    const overSqEl = wasDragging
+      ? document.elementFromPoint(e.clientX, e.clientY)?.closest(".sq")
+      : null;
+    const toSq = overSqEl ? Number(overSqEl.dataset.sq) : null;
+    clearDrag();
+
+    if (wasDragging && toSq !== null && toSq !== fromSq) {
+      const mv = state.legalMoves.find((m) => m.from === fromSq && m.to === toSq);
+      if (mv && state.gameActive && state.gameMode === "human" && !state.busy) {
+        state.selectedSq = null;
+        await submitHumanMove(mv.from, mv.to);
+      }
+    }
+  };
+
+  window.addEventListener("pointerup", finishPointer);
+  window.addEventListener("pointercancel", clearDrag);
+}
+
 function renderBoard() {
   const boardEl = document.getElementById("chessboard");
   boardEl.innerHTML = "";
@@ -1043,6 +1147,7 @@ async function finishConnect(type, pubkey, provider = null) {
 }
 
 function init() {
+  setupBoardPointerDrag();
   renderBoard();
   setEffortLevel(116);
   document.getElementById("kv-program").textContent = shortKey(PROGRAM_ID.toBase58());
@@ -1231,7 +1336,7 @@ function init() {
 
       if (state.gameMode === "human") {
         document.getElementById("human-title").textContent = "Challenger (White)";
-        document.getElementById("human-sub").textContent = "Click any White piece to play (0 popups)";
+        document.getElementById("human-sub").textContent = "Tap or drag any White piece to play (0 popups)";
         document.getElementById("turn-pill").textContent = "Your Turn (0 Popups)";
         document.getElementById("status-text").textContent = `Session Active (${EFFORT_META[state.effortTxs]?.label}) • Your Move`;
       } else {
@@ -1254,6 +1359,19 @@ function init() {
 
   document.getElementById("btn-close-summary").addEventListener("click", () => {
     document.getElementById("modal-summary").classList.remove("open");
+  });
+
+  document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-close-modal");
+      if (id) document.getElementById(id)?.classList.remove("open");
+    });
+  });
+
+  document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) backdrop.classList.remove("open");
+    });
   });
 }
 

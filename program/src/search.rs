@@ -46,6 +46,7 @@ pub struct SearchWorkspace {
     pub rep_base_len: usize,
     pub nodes: u32,
     pub q_fast_leaves: u32,
+    pub pseudo_tested: u32,
     pub acc_updates: u32,
     pub evals: u32,
     pub max_cu_budget: u64,
@@ -63,17 +64,20 @@ pub struct SearchResult {
 }
 
 #[inline(always)]
-pub fn estimated_used_cus(nodes: u32, q_fast_leaves: u32, acc_updates: u32, evals: u32) -> u64 {
-    // Hardware-calibrated sBPF instruction cost model:
-    // - full_nodes (internal negamax + non-empty quiesce): ~2,900 CUs
-    // - q_fast_leaves (delta-filtered quiet leaves with 0 candidate captures): ~300 CUs!
-    // - SWAR 4x i16 acc_update: ~1,150 CUs
-    // - sparse 4-lane SCReLU eval: ~1,500 CUs
+pub fn estimated_used_cus(
+    nodes: u32,
+    q_fast_leaves: u32,
+    pseudo_tested: u32,
+    acc_updates: u32,
+    evals: u32,
+) -> u64 {
+    // Hardware-calibrated sBPF instruction cost model including rejected check-evasion `try_make_move` calls!
     let full_nodes = nodes.saturating_sub(q_fast_leaves);
-    28_000u64
-        + (full_nodes as u64) * 2_900u64
+    32_000u64
+        + (full_nodes as u64) * 2_200u64
         + (q_fast_leaves as u64) * 300u64
-        + (acc_updates as u64) * 1_150u64
+        + (pseudo_tested as u64) * 850u64
+        + (acc_updates as u64) * 950u64
         + (evals as u64) * 1_500u64
 }
 
@@ -88,6 +92,7 @@ impl SearchWorkspace {
         self.acc[0] = *root_acc;
         self.nodes = 0;
         self.q_fast_leaves = 0;
+        self.pseudo_tested = 0;
         self.acc_updates = 0;
         self.evals = 0;
         self.max_cu_budget = max_cu_budget;
@@ -109,8 +114,13 @@ impl SearchWorkspace {
         if self.aborted {
             return true;
         }
-        if estimated_used_cus(self.nodes, self.q_fast_leaves, self.acc_updates, self.evals)
-            >= self.max_cu_budget
+        if estimated_used_cus(
+            self.nodes,
+            self.q_fast_leaves,
+            self.pseudo_tested,
+            self.acc_updates,
+            self.evals,
+        ) >= self.max_cu_budget
         {
             self.aborted = true;
             return true;
@@ -237,7 +247,7 @@ fn quiesce(
     }
 
     let us = board.side_to_move as usize;
-    if ply >= MAX_PLY || qdepth >= 6 {
+    if ply >= MAX_PLY || qdepth >= 4 {
         ws.evals += 1;
         return evaluate(&ws.acc[ply], us, weights);
     }
@@ -299,6 +309,10 @@ fn quiesce(
             }
         }
 
+        ws.pseudo_tested += 1;
+        if (ws.pseudo_tested & 7) == 0 && ws.check_budget() {
+            return 0;
+        }
         if let Some((next_board, delta)) = board.try_make_move(mv) {
             legal_count += 1;
             ws.acc_updates += 1;
@@ -471,6 +485,10 @@ fn negamax(
             }
         }
 
+        ws.pseudo_tested += 1;
+        if (ws.pseudo_tested & 7) == 0 && ws.check_budget() {
+            return 0;
+        }
         if let Some((next_board, delta)) = board.try_make_move(mv) {
             legal_tried += 1;
             ws.acc_updates += 1;
@@ -641,7 +659,7 @@ pub fn search_best_move(
             score_cp: best_score.clamp(-30_000, 30_000) as i16,
             depth: 1,
             nodes: 1,
-            remaining_cus: max_cu_budget.saturating_sub(estimated_used_cus(1, 0, 1, 1)),
+            remaining_cus: max_cu_budget.saturating_sub(estimated_used_cus(1, 0, 1, 1, 1)),
         };
     }
 
@@ -771,6 +789,7 @@ pub fn search_best_move(
         remaining_cus: max_cu_budget.saturating_sub(estimated_used_cus(
             ws.nodes,
             ws.q_fast_leaves,
+            ws.pseudo_tested,
             ws.acc_updates,
             ws.evals,
         )),

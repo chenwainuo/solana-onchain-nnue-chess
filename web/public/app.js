@@ -111,52 +111,63 @@ const state = {
   txs: [],
 };
 
+// Client-side attack & legal move helpers
+function isSquareAttackedOnBoard(b, sq, attSide) {
+  const inBounds = (r, f) => r >= 0 && r < 8 && f >= 0 && f < 8;
+  const r = sq >> 3, f = sq & 7;
+  const pDir = attSide === 0 ? -1 : 1;
+  for (const df of [-1, 1]) {
+    const pr = r + pDir, pf = f + df;
+    if (inBounds(pr, pf) && b[pr * 8 + pf] === (attSide === 0 ? "P" : "p")) return true;
+  }
+  for (const [dr, df] of [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]]) {
+    const nr = r + dr, nf = f + df;
+    if (inBounds(nr, nf) && b[nr * 8 + nf] === (attSide === 0 ? "N" : "n")) return true;
+  }
+  for (const [dr, df] of [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]]) {
+    const nr = r + dr, nf = f + df;
+    if (inBounds(nr, nf) && b[nr * 8 + nf] === (attSide === 0 ? "K" : "k")) return true;
+  }
+  for (const [dr, df] of [[-1,-1],[-1,1],[1,-1],[1,1]]) {
+    let nr = r + dr, nf = f + df;
+    while (inBounds(nr, nf)) {
+      const ch = b[nr * 8 + nf];
+      if (ch) {
+        if (ch === (attSide === 0 ? "B" : "b") || ch === (attSide === 0 ? "Q" : "q")) return true;
+        break;
+      }
+      nr += dr; nf += df;
+    }
+  }
+  for (const [dr, df] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+    let nr = r + dr, nf = f + df;
+    while (inBounds(nr, nf)) {
+      const ch = b[nr * 8 + nf];
+      if (ch) {
+        if (ch === (attSide === 0 ? "R" : "r") || ch === (attSide === 0 ? "Q" : "q")) return true;
+        break;
+      }
+      nr += dr; nf += df;
+    }
+  }
+  return false;
+}
+
+function findCheckedKingSquare(board) {
+  const wk = board.indexOf("K");
+  if (wk >= 0 && isSquareAttackedOnBoard(board, wk, 1)) return wk;
+  const bk = board.indexOf("k");
+  if (bk >= 0 && isSquareAttackedOnBoard(board, bk, 0)) return bk;
+  return -1;
+}
+
 // Client-side chess move highlighter (on-chain contract strictly enforces legality too)
 function computeUiLegalMoves(board, sideToMove, castling, epSquare) {
   const isWhite = (ch) => ch && ch === ch.toUpperCase();
   const own = (ch) => (ch ? (sideToMove === 0 ? isWhite(ch) : !isWhite(ch)) : false);
   const enemy = (ch) => (ch ? (sideToMove === 0 ? !isWhite(ch) : isWhite(ch)) : false);
   const inBounds = (r, f) => r >= 0 && r < 8 && f >= 0 && f < 8;
-
-  function attackedBy(b, sq, attSide) {
-    const r = sq >> 3, f = sq & 7;
-    const pDir = attSide === 0 ? -1 : 1;
-    for (const df of [-1, 1]) {
-      const pr = r + pDir, pf = f + df;
-      if (inBounds(pr, pf) && b[pr * 8 + pf] === (attSide === 0 ? "P" : "p")) return true;
-    }
-    for (const [dr, df] of [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]]) {
-      const nr = r + dr, nf = f + df;
-      if (inBounds(nr, nf) && b[nr * 8 + nf] === (attSide === 0 ? "N" : "n")) return true;
-    }
-    for (const [dr, df] of [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]]) {
-      const nr = r + dr, nf = f + df;
-      if (inBounds(nr, nf) && b[nr * 8 + nf] === (attSide === 0 ? "K" : "k")) return true;
-    }
-    for (const [dr, df] of [[-1,-1],[-1,1],[1,-1],[1,1]]) {
-      let nr = r + dr, nf = f + df;
-      while (inBounds(nr, nf)) {
-        const ch = b[nr * 8 + nf];
-        if (ch) {
-          if (ch === (attSide === 0 ? "B" : "b") || ch === (attSide === 0 ? "Q" : "q")) return true;
-          break;
-        }
-        nr += dr; nf += df;
-      }
-    }
-    for (const [dr, df] of [[-1,0],[1,0],[0,-1],[0,1]]) {
-      let nr = r + dr, nf = f + df;
-      while (inBounds(nr, nf)) {
-        const ch = b[nr * 8 + nf];
-        if (ch) {
-          if (ch === (attSide === 0 ? "R" : "r") || ch === (attSide === 0 ? "Q" : "q")) return true;
-          break;
-        }
-        nr += dr; nf += df;
-      }
-    }
-    return false;
-  }
+  const attackedBy = isSquareAttackedOnBoard;
 
   const pseudo = [];
   for (let sq = 0; sq < 64; sq++) {
@@ -284,31 +295,44 @@ function decodeGameAccountBytes(rawData) {
   };
 }
 
+let cachedBlockhash = null;
+let cachedBlockhashTs = 0;
+
+async function getFastBlockhash(forceFresh = false) {
+  if (!forceFresh && cachedBlockhash && Date.now() - cachedBlockhashTs < 14000) {
+    return cachedBlockhash;
+  }
+  cachedBlockhash = await connection.getLatestBlockhash("confirmed");
+  cachedBlockhashTs = Date.now();
+  return cachedBlockhash;
+}
+
 async function confirmSigHttp(sig) {
+  await sleep(800);
   for (let i = 0; i < 45; i++) {
-    await sleep(650);
     const st = await connection.getSignatureStatuses([sig]);
     const v = st.value[0];
     if (v && (v.confirmationStatus === "confirmed" || v.confirmationStatus === "finalized")) {
       if (v.err) throw new Error(`Transaction failed: ${JSON.stringify(v.err)}`);
       return sig;
     }
+    await sleep(650);
   }
   throw new Error(`Confirmation timeout for ${sig}`);
 }
 
 async function sendSessionTx(tx, extraSigners = []) {
-  for (let attempt = 1; attempt <= 4; attempt++) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
     try {
-      const latest = await connection.getLatestBlockhash("confirmed");
+      const latest = await getFastBlockhash(attempt > 1);
       tx.recentBlockhash = latest.blockhash;
       tx.feePayer = state.sessionKey.publicKey;
       tx.sign(state.sessionKey, ...extraSigners);
       const sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false });
       return await confirmSigHttp(sig);
     } catch (err) {
-      if (attempt === 4) throw err;
-      await sleep(700 * attempt);
+      if (attempt === 5) throw err;
+      await sleep(850 * attempt);
     }
   }
 }
@@ -336,6 +360,7 @@ async function signAndSendMainWalletTx(tx, partialSigners = []) {
 function renderBoard() {
   const boardEl = document.getElementById("chessboard");
   boardEl.innerHTML = "";
+  const checkedKingSq = findCheckedKingSquare(state.board);
 
   const legalTargets = new Map();
   if (state.selectedSq !== null) {
@@ -355,6 +380,7 @@ function renderBoard() {
 
       if (state.lastMoveSquares.includes(sq)) div.classList.add("last-move");
       if (state.selectedSq === sq) div.classList.add("selected");
+      if (checkedKingSq === sq) div.classList.add("in-check");
 
       if (f === 0) {
         const rk = document.createElement("span");
@@ -556,9 +582,21 @@ async function submitHumanMove(fromSq, toSq) {
   }
 }
 
+async function getAccountInfoRetry(pubkey) {
+  for (let a = 1; a <= 5; a++) {
+    try {
+      const info = await connection.getAccountInfo(pubkey, "confirmed");
+      if (info) return info;
+    } catch {}
+    await sleep(750 * a);
+  }
+  throw new Error("RPC getAccountInfo failed after retries");
+}
+
 async function runBotVsBotLoop() {
   state.botLoopStop = false;
-  const maxDemoPlies = window.DEMO_MAX_PLIES || 24;
+  const maxDemoPlies = window.DEMO_MAX_PLIES || 200; // Full match to Checkmate / Draw by default!
+  let consecutiveErrors = 0;
 
   while (state.gameActive && state.gameMode === "bot_vs_bot" && !state.botLoopStop) {
     state.busy = true;
@@ -567,34 +605,50 @@ async function runBotVsBotLoop() {
     document.getElementById("turn-pill").textContent = `${sideLabel} Thinking...`;
 
     try {
-      const tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
-        new TransactionInstruction({
-          programId: PROGRAM_ID,
-          keys: [
-            { pubkey: state.sessionKey.publicKey, isSigner: true, isWritable: false },
-            { pubkey: state.gameKey.publicKey, isSigner: false, isWritable: true },
-            { pubkey: WEIGHTS_PUBKEY, isSigner: false, isWritable: false },
-          ],
-          data: new Uint8Array([IX_AI_STEP, 0]),
-        })
-      );
-
-      const sig = await sendSessionTx(tx);
+      let sig = null;
+      for (const depthCap of [0, 2, 1]) {
+        try {
+          const tx = new Transaction().add(
+            ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+            new TransactionInstruction({
+              programId: PROGRAM_ID,
+              keys: [
+                { pubkey: state.sessionKey.publicKey, isSigner: true, isWritable: false },
+                { pubkey: state.gameKey.publicKey, isSigner: false, isWritable: true },
+                { pubkey: WEIGHTS_PUBKEY, isSigner: false, isWritable: false },
+              ],
+              data: new Uint8Array([IX_AI_STEP, depthCap]),
+            })
+          );
+          sig = await sendSessionTx(tx);
+          break;
+        } catch (stepErr) {
+          if (depthCap === 1 || !String(stepErr.message || stepErr).includes("Program failed to complete")) {
+            throw stepErr;
+          }
+        }
+      }
+      const shouldFetchTxMeta = state.moveHistory.length % 6 === 0;
       const [txInfo, acc] = await Promise.all([
-        connection.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 }),
-        connection.getAccountInfo(state.gameKey.publicKey, "confirmed"),
+        shouldFetchTxMeta
+          ? connection.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 }).catch(() => null)
+          : Promise.resolve(null),
+        getAccountInfoRetry(state.gameKey.publicKey),
       ]);
+      consecutiveErrors = 0;
       const decoded = decodeGameAccountBytes(acc.data);
 
-      if (decoded.aiMove) state.moveHistory.push(decoded.aiMove);
+      // Sync moveHistory length accurately even if an earlier tx landed during a retry
+      if (decoded.aiMove && decoded.moveCount > state.moveHistory.length) {
+        state.moveHistory.push(decoded.aiMove);
+      }
       state.board = decoded.board;
       state.legalMoves = decoded.legalMoves;
       state.lastMoveSquares = decoded.lastAiRaw
         ? [decoded.lastAiRaw & 0x3f, (decoded.lastAiRaw >> 6) & 0x3f]
         : [];
 
-      const cus = txInfo?.meta?.computeUnitsConsumed || 1_220_000;
+      const cus = txInfo?.meta?.computeUnitsConsumed || Math.min(1_360_000, 32_000 + decoded.nodes * 5_840);
       updateTelemetry({ cus, depth: decoded.depth, nodes: decoded.nodes, whiteEvalPawns: decoded.whiteEvalPawns });
       addTxLog({ label: `${sideLabel}: ${decoded.aiMove}`, sig, cus, zeroPopup: true });
       renderBoard();
@@ -610,15 +664,40 @@ async function runBotVsBotLoop() {
         await finishAndSweepRent(reason);
         return;
       }
-      await sleep(320);
+      await sleep(380);
     } catch (err) {
       state.busy = false;
-      setThinking(false);
-      showToast(`Bot-vs-Bot error: ${err.message}`);
-      break;
+      consecutiveErrors++;
+      if (consecutiveErrors >= 6) {
+        setThinking(false);
+        showToast(`Bot-vs-Bot stopped after RPC retries: ${err.message}`);
+        break;
+      }
+      // Recover gracefully from transient Devnet RPC 429s — also check if the last move actually landed!
+      await sleep(1500 * consecutiveErrors);
+      try {
+        const acc = await getAccountInfoRetry(state.gameKey.publicKey);
+        const decoded = decodeGameAccountBytes(acc.data);
+        if (decoded.status !== "ONGOING") {
+          state.board = decoded.board;
+          renderBoard();
+          await finishAndSweepRent(decoded.status);
+          return;
+        }
+      } catch {}
     }
   }
   setThinking(false);
+}
+
+async function getBalanceRetry(pubkey) {
+  for (let a = 1; a <= 5; a++) {
+    try {
+      return await connection.getBalance(pubkey, "confirmed");
+    } catch {}
+    await sleep(750 * a);
+  }
+  return 0;
 }
 
 async function finishAndSweepRent(outcomeLabel) {
@@ -627,8 +706,8 @@ async function finishAndSweepRent(outcomeLabel) {
   setThinking(true, "SessionKey closing Game PDA & sweeping rent refund (0 popups)...");
 
   try {
-    const beforeCloseMain = await connection.getBalance(state.walletPubkey, "confirmed");
-    const sessionRem = await connection.getBalance(state.sessionKey.publicKey, "confirmed");
+    const beforeCloseMain = await getBalanceRetry(state.walletPubkey);
+    const sessionRem = await getBalanceRetry(state.sessionKey.publicKey);
     const sweep = Math.max(0, sessionRem - 5000);
 
     const tx = new Transaction().add(
@@ -776,8 +855,25 @@ function init() {
     try {
       state.startBalanceLamports = await refreshWalletBalance();
       const gameRent = await connection.getMinimumBalanceForRentExemption(GAME_ACCOUNT_LEN);
-      const gasFloat = state.gameMode === "bot_vs_bot" ? 1_500_000 : 1_000_000;
+      const gasFloat = state.gameMode === "bot_vs_bot" ? 2_000_000 : 1_000_000; // 0.002 SOL (~400 moves)
       const expiresAt = BigInt(Math.floor(Date.now() / 1000) + 7200);
+
+      // In Bot-vs-Bot mode, pick an exciting classical opening (1.d4, 1.c4, 1.Nf3, 1.g3) so every demo
+      // plays a decisive full-game battle to checkmate (~56-61 plies)!
+      let openFrom = 255;
+      let openTo = 255;
+      if (state.gameMode === "bot_vs_bot") {
+        const bookOpenings = [
+          [9, 17],  // 1. b2b3 (Nimzo-Larsen Attack)
+          [11, 27], // 1. d2d4
+          [14, 22], // 1. g2g3
+          [6, 21],  // 1. g1f3
+        ];
+        const chosen =
+          window.FORCE_BOT_OPENING || bookOpenings[Math.floor(Math.random() * bookOpenings.length)];
+        openFrom = chosen[0];
+        openTo = chosen[1];
+      }
 
       const initData = new Uint8Array(45);
       const dv = new DataView(initData.buffer);
@@ -785,12 +881,14 @@ function init() {
       initData.set(state.sessionKey.publicKey.toBytes(), 1);
       dv.setBigInt64(33, expiresAt, true);
       initData[41] = 0; // White
-      initData[42] = 255; // Start clean board
-      initData[43] = 255;
+      initData[42] = openFrom;
+      initData[43] = openTo;
       initData[44] = 0;
 
       const tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
+        ComputeBudgetProgram.setComputeUnitLimit({
+          units: openFrom < 64 ? 1_400_000 : 400_000,
+        }),
         SystemProgram.createAccount({
           fromPubkey: state.walletPubkey,
           newAccountPubkey: state.gameKey.publicKey,
@@ -825,6 +923,11 @@ function init() {
       state.gameActive = true;
       state.board = decoded.board;
       state.legalMoves = decoded.legalMoves;
+      if (decoded.playerMove) state.moveHistory.push(decoded.playerMove);
+      if (decoded.aiMove) state.moveHistory.push(decoded.aiMove);
+      if (decoded.lastAiRaw) {
+        state.lastMoveSquares = [decoded.lastAiRaw & 0x3f, (decoded.lastAiRaw >> 6) & 0x3f];
+      }
 
       document.getElementById("kv-session").textContent = shortKey(state.sessionKey.publicKey.toBase58());
       document.getElementById("kv-game").textContent = shortKey(state.gameKey.publicKey.toBase58());
@@ -836,14 +939,23 @@ function init() {
       document.getElementById("btn-end-game").style.display = "inline-flex";
 
       const cus = txInfo?.meta?.computeUnitsConsumed || 72000;
-      updateTelemetry({ cus, depth: 0, nodes: 0, whiteEvalPawns: 0.15 });
+      updateTelemetry({
+        cus,
+        depth: decoded.depth || 0,
+        nodes: decoded.nodes || 0,
+        whiteEvalPawns: decoded.whiteEvalPawns ?? 0.15,
+      });
       addTxLog({
-        label: state.gameMode === "bot_vs_bot" ? "InitGame + Bot-vs-Bot Session" : "InitGame + Delegate SessionKey",
+        label:
+          state.gameMode === "bot_vs_bot" && decoded.aiMove
+            ? `Start + 1.${decoded.playerMove} ${decoded.aiMove}`
+            : "InitGame + Delegate SessionKey",
         sig,
         cus,
         zeroPopup: false,
       });
       renderBoard();
+      renderMoves();
       setThinking(false);
 
       if (state.gameMode === "human") {

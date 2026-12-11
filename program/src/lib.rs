@@ -77,9 +77,9 @@ pub struct GameAccount {
 
 pub const GAME_ACCOUNT_LEN: usize = core::mem::size_of::<GameAccount>();
 
-/// Target search budget (~1.14M calibrated CUs -> ~1.10M-1.28M actual CUs, leaving >120k safety headroom).
-const DEFAULT_CU_BUDGET: u64 = 1_140_000;
-const INIT_GAME_CU_BUDGET: u64 = 1_080_000;
+/// Target search budget (~940k calibrated CUs -> safe even in complex check-evasion quiescence trees).
+const DEFAULT_CU_BUDGET: u64 = 940_000;
+const INIT_GAME_CU_BUDGET: u64 = 900_000;
 const MAX_SEARCH_DEPTH: u8 = 10;
 
 #[inline(always)]

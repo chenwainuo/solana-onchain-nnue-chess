@@ -1,9 +1,9 @@
 # Solana NNUE Chess — 100% On-Chain sBPF Neural Inference (Sign-Once UX)
 
 **Live App (Vercel):** [https://solana-onchain-nnue-chess.vercel.app](https://solana-onchain-nnue-chess.vercel.app)  
-**20s Speedup Video:** [https://solana-onchain-nnue-chess.vercel.app/demo-20s.mp4](https://solana-onchain-nnue-chess.vercel.app/demo-20s.mp4) | **Full 60s Video:** [https://solana-onchain-nnue-chess.vercel.app/demo.mp4](https://solana-onchain-nnue-chess.vercel.app/demo.mp4)
+**30s Full Bot-vs-Bot Checkmate:** [GIF](https://solana-onchain-nnue-chess.vercel.app/bot-vs-bot-30s.gif) · [MP4](https://solana-onchain-nnue-chess.vercel.app/bot-vs-bot-30s.mp4) | **20s Human-vs-Bot Demo:** [MP4](https://solana-onchain-nnue-chess.vercel.app/demo-20s.mp4)
 
-![Solana NNUE Chess 20s Live Devnet Demo](onchain_chess_devnet_20s.gif)
+![Solana NNUE Chess Full 68-Ply On-Chain Bot-vs-Bot Checkmate Match](bot_vs_bot_full_match_30s.gif)
 
 A 100% on-chain chess AI deployed on **Solana Devnet** (`AZDcPd9vMa1WUqTZP6coF9dZDUxizYQhyRNKPFnWMM9Q`), executing quantized neural network inference and alpha-beta search directly inside the Solana Virtual Machine (sBPF) within a single transaction.
 

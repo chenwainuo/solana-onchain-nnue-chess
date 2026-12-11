@@ -15,4 +15,5 @@ arena/target/
 weights/akimbo_teacher.bin
 weights/legal_positions.bin
 web/recordings_tmp/
-web/public/demo.mp4
+web/public/demo*.mp4
+web/public/demo*.gif

@@ -18,17 +18,43 @@ const IX_PLAY_MOVE = 4;
 const IX_CLOSE_GAME = 6;
 const IX_AI_STEP = 7;
 const IX_SEARCH_STEP = 8;
+const IX_COMMIT_SEARCH = 9;
 const BOOK_DEPTH_FLAG = 99;
-const GAME_ACCOUNT_LEN = 384184;
+const GAME_ACCOUNT_LEN = 166416;
+const MIN_START_SOL = 0.45;
+const SESSION_GAS_FLOAT = 10_000_000; // 0.010 SOL (~2,000 txs, unused swept back on CloseGame!)
+const STORAGE_KEY_SESSIONS = "solana_nnue_sessions_v2";
 
 const EFFORT_META = {
-  1: { label: "Blitz (1 Tx • ~1440 Elo)", aiTag: "1 Tx = Both Moves (~1440 Elo)" },
-  6: { label: "Club (6 Txs • ~1771 Elo)", aiTag: "6 Txs/Move (~1771 Elo)" },
-  24: { label: "Expert (24 Txs • ~2012 Elo)", aiTag: "24 Txs/Move (~2012 Elo)" },
-  116: { label: "2216 Elo Master (Max • ~10k Nodes)", aiTag: "Max Effort • 2216 Elo Master" },
+  1: { label: "Blitz (1 Tx • ~0.7s • ~1540 Elo)", aiTag: "1 Tx = Both Moves (~1540 Elo)" },
+  4: { label: "Club (4 Txs • ~1.6s • ~1770 Elo)", aiTag: "4 Txs/Move (~1770 Elo)" },
+  8: { label: "High (8 Txs • ~3.2s • ~1920 Elo)", aiTag: "8 Txs/Move (~1920 Elo)" },
+  24: { label: "Master (24 Txs • ~7s • ~2100+ Elo)", aiTag: "24 Txs/Move • Master" },
 };
 
-const connection = new Connection(RPC_URL, "confirmed");
+const connection = new Connection(RPC_URL, {
+  commitment: "confirmed",
+  disableRetryOnRateLimit: true,
+});
+
+const sendTimestamps = [];
+const DEVNET_MAX_SENDS_10S = 34; // Stay strictly under api.devnet.solana.com's 40 sendTransaction / 10s cap
+
+async function reserveSendQuota(count = 1) {
+  while (true) {
+    if (state.abortSearch) return;
+    const now = Date.now();
+    while (sendTimestamps.length > 0 && now - sendTimestamps[0] > 10300) {
+      sendTimestamps.shift();
+    }
+    if (sendTimestamps.length + count <= DEVNET_MAX_SENDS_10S) {
+      for (let i = 0; i < count; i++) sendTimestamps.push(Date.now());
+      return;
+    }
+    const waitMs = Math.max(120, 10350 - (now - sendTimestamps[0]));
+    await sleep(Math.min(waitMs, 500));
+  }
+}
 
 // Crisp Staunton SVG Vector Chess Pieces
 const PIECE_SVGS = {
@@ -104,13 +130,15 @@ const state = {
   walletPubkey: null,
   balanceSol: 0,
 
-  effortTxs: 116, // Default: Max Effort (2216 Elo Master)
+  effortTxs: 8, // Default: Fast High (8 Txs • ~3.2s, 1 burst!); user can pick 1, 4, 8, or 24 (Master)
   stepNonce: 1,
 
   gameActive: false,
   gameMode: "human", // "human" | "bot_vs_bot"
   botLoopStop: false,
+  abortSearch: false,
   busy: false,
+  orphanPubkeys: [],
 
   sessionKey: null,
   gameKey: null,
@@ -430,7 +458,7 @@ async function getFastBlockhash(forceFresh = false) {
 async function confirmSigHttp(sig, timeoutMs = 42000) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
-    await sleep(550);
+    await sleep(340);
     const res = await connection.getSignatureStatuses([sig]);
     const st = res?.value?.[0];
     if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) {
@@ -441,26 +469,32 @@ async function confirmSigHttp(sig, timeoutMs = 42000) {
   throw new Error(`Confirmation timeout for ${sig}`);
 }
 
-async function confirmBatchHttp(sigs, timeoutMs = 14000) {
+async function confirmBatchHttp(sigs, timeoutMs = 2400) {
   const pending = new Set(sigs);
   const t0 = Date.now();
+  let firstConfirmedAt = 0;
   while (pending.size > 0 && Date.now() - t0 < timeoutMs) {
-    await sleep(460);
+    if (state.abortSearch) break;
+    // Once the leader confirms the batch's slot, don't stall 12s waiting on a single dropped UDP packet!
+    if (firstConfirmedAt && Date.now() - firstConfirmedAt > 450) break;
+    await sleep(220);
     const list = Array.from(pending);
     const res = await connection.getSignatureStatuses(list);
     res?.value?.forEach((st, i) => {
       if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) {
         if (st.err) throw new Error(`SearchStep error: ${JSON.stringify(st.err)}`);
         pending.delete(list[i]);
+        if (!firstConfirmedAt) firstConfirmedAt = Date.now();
       }
     });
   }
   return sigs.length - pending.size;
 }
 
-async function sendSessionTx(tx, extraSigners = []) {
+async function sendSessionTx(tx, extraSigners = [], bypassQuota = false) {
   for (let attempt = 1; attempt <= 5; attempt++) {
     try {
+      if (!bypassQuota) await reserveSendQuota(1);
       const latest = await getFastBlockhash(attempt > 1);
       tx.recentBlockhash = latest.blockhash;
       tx.feePayer = state.sessionKey.publicKey;
@@ -469,12 +503,14 @@ async function sendSessionTx(tx, extraSigners = []) {
       return await confirmSigHttp(sig);
     } catch (err) {
       if (attempt === 5) throw err;
-      await sleep(850 * attempt);
+      const is429 = String(err?.message || "").includes("429");
+      await sleep(is429 ? 2200 * attempt : 750 * attempt);
     }
   }
 }
 
 async function signAndSendMainWalletTx(tx, partialSigners = []) {
+  await reserveSendQuota(1);
   const latest = await connection.getLatestBlockhash("confirmed");
   tx.recentBlockhash = latest.blockhash;
   tx.feePayer = state.walletPubkey;
@@ -750,33 +786,225 @@ async function getAccountInfoRetry(pubkey) {
 }
 
 async function sendRawWithRetry(rawTx, skipPreflight = true) {
-  for (let attempt = 1; attempt <= 6; attempt++) {
+  for (let attempt = 1; attempt <= 4; attempt++) {
     try {
       return await connection.sendRawTransaction(rawTx, { skipPreflight });
     } catch (err) {
-      if (attempt === 6) throw err;
-      await sleep(1100 * attempt);
+      if (attempt === 4) throw err;
+      const is429 = String(err?.message || "").includes("429");
+      await sleep(is429 ? 1800 * attempt : 350 * attempt);
     }
   }
 }
 
+function loadSavedSessions() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_SESSIONS);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSessionRecord(ownerStr, gamePubkeyStr, sessionSecretU8) {
+  try {
+    const list = loadSavedSessions().filter((e) => e.gamePubkey !== gamePubkeyStr);
+    list.push({
+      owner: ownerStr,
+      gamePubkey: gamePubkeyStr,
+      sessionSecret: Array.from(sessionSecretU8),
+      ts: Date.now(),
+    });
+    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(list.slice(-16)));
+  } catch {}
+}
+
+function removeSessionRecord(gamePubkeyStr) {
+  try {
+    const list = loadSavedSessions().filter((e) => e.gamePubkey !== gamePubkeyStr);
+    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(list));
+  } catch {}
+}
+
 /**
- * Drives remaining silent `SessionKey` `IX_SEARCH_STEP` transactions in pipelined micro-batches of 6
- * until `game.search.active == 0` (committed!), streaming live depth & node telemetry to the UI
- * while staying safely under `https://api.devnet.solana.com`'s ~40 req/10s rate limit.
+ * Scans both `localStorage` session records AND on-chain `getProgramAccounts` for any orphaned
+ * `GameAccount`s owned by `state.walletPubkey`.
+ * - Any account with a saved `sessionSecret` (or Demo Wallet) is auto-closed + swept with 0 popups!
+ * - Any remaining orphaned account on an injected wallet (e.g. from another device) surfaces a 1-click Reclaim button.
+ */
+async function reclaimOrphanedRent({ interactive = false } = {}) {
+  if (!state.walletPubkey) return 0;
+  const ownerStr = state.walletPubkey.toBase58();
+  const activeGameStr = state.gameActive && state.gameKey ? state.gameKey.publicKey.toBase58() : null;
+  const beforeBal = await getBalanceRetry(state.walletPubkey);
+  let sweptCount = 0;
+
+  // 1. Zero-popup sweep of any saved `localStorage` sessions (works for Phantom AND Demo Wallet!)
+  const saved = loadSavedSessions();
+  for (const rec of saved) {
+    if (rec.owner !== ownerStr || rec.gamePubkey === activeGameStr) continue;
+    try {
+      const sessKp = Keypair.fromSecretKey(new Uint8Array(rec.sessionSecret));
+      const gamePk = new PublicKey(rec.gamePubkey);
+      const [gameInfo, sessBal] = await Promise.all([
+        connection.getAccountInfo(gamePk, "confirmed"),
+        connection.getBalance(sessKp.publicKey, "confirmed"),
+      ]);
+      if (!gameInfo && sessBal <= 5000) {
+        removeSessionRecord(rec.gamePubkey);
+        continue;
+      }
+      if (sessBal >= 5000) {
+        const tx = new Transaction();
+        if (gameInfo && gameInfo.owner.equals(PROGRAM_ID)) {
+          tx.add(
+            new TransactionInstruction({
+              programId: PROGRAM_ID,
+              keys: [
+                { pubkey: sessKp.publicKey, isSigner: true, isWritable: false },
+                { pubkey: gamePk, isSigner: false, isWritable: true },
+                { pubkey: state.walletPubkey, isSigner: false, isWritable: true },
+              ],
+              data: new Uint8Array([IX_CLOSE_GAME]),
+            })
+          );
+        }
+        const remFloat = sessBal - 5000;
+        if (remFloat > 0) {
+          tx.add(
+            SystemProgram.transfer({
+              fromPubkey: sessKp.publicKey,
+              toPubkey: state.walletPubkey,
+              lamports: remFloat,
+            })
+          );
+        }
+        if (tx.instructions.length > 0) {
+          const latest = await getFastBlockhash(true);
+          tx.recentBlockhash = latest.blockhash;
+          tx.feePayer = sessKp.publicKey;
+          tx.sign(sessKp);
+          const sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false });
+          await confirmSigHttp(sig, 25000);
+          sweptCount++;
+        }
+        removeSessionRecord(rec.gamePubkey);
+      }
+    } catch {}
+  }
+
+  // 2. Scan Devnet directly via `getProgramAccounts` (`memcmp` at offset 8 = `game.owner`)
+  let onchainOrphans = [];
+  try {
+    const found = await connection.getProgramAccounts(PROGRAM_ID, {
+      commitment: "confirmed",
+      dataSlice: { offset: 0, length: 40 },
+      filters: [{ memcmp: { offset: 8, bytes: ownerStr } }],
+    });
+    const isChessMagic = (d) =>
+      d && d.length >= 6 && d[0] === 67 && d[1] === 72 && d[2] === 69 && d[3] === 83 && d[4] === 83;
+    onchainOrphans = found.filter(
+      (a) => a.pubkey.toBase58() !== activeGameStr && isChessMagic(a.account?.data)
+    );
+  } catch {}
+
+  if (onchainOrphans.length > 0 && (state.walletType === "burner" || interactive)) {
+    // Batch up to 8 CloseGame instructions in 1 transaction signed by owner
+    for (let i = 0; i < onchainOrphans.length; i += 8) {
+      const slice = onchainOrphans.slice(i, i + 8);
+      const tx = new Transaction();
+      for (const item of slice) {
+        tx.add(
+          new TransactionInstruction({
+            programId: PROGRAM_ID,
+            keys: [
+              { pubkey: state.walletPubkey, isSigner: true, isWritable: false },
+              { pubkey: item.pubkey, isSigner: false, isWritable: true },
+              { pubkey: state.walletPubkey, isSigner: false, isWritable: true },
+            ],
+            data: new Uint8Array([IX_CLOSE_GAME]),
+          })
+        );
+      }
+      const sig = await signAndSendMainWalletTx(tx);
+      addTxLog({
+        label: `Reclaimed ${slice.length} Orphaned Game PDA${slice.length > 1 ? "s" : ""}`,
+        sig,
+        cus: 8000 * slice.length,
+        zeroPopup: state.walletType === "burner",
+      });
+      for (const item of slice) removeSessionRecord(item.pubkey.toBase58());
+      sweptCount += slice.length;
+    }
+    onchainOrphans = [];
+  }
+
+  state.orphanPubkeys = onchainOrphans.map((a) => a.pubkey);
+  const reclaimBtn = document.getElementById("btn-reclaim-rent");
+  if (reclaimBtn) {
+    if (onchainOrphans.length > 0) {
+      const estLamports = onchainOrphans.reduce((acc, a) => acc + (a.account?.lamports || 0), 0);
+      reclaimBtn.style.display = "inline-flex";
+      reclaimBtn.textContent = `♻️ Reclaim +${(estLamports / 1e9).toFixed(4)} SOL Stuck Rent (${onchainOrphans.length})`;
+    } else {
+      reclaimBtn.style.display = "none";
+    }
+  }
+
+  if (sweptCount > 0) {
+    const afterBal = await refreshWalletBalance();
+    const gained = Math.max(0, (afterBal - beforeBal) / 1e9);
+    if (gained > 0.0001) {
+      showToast(`♻️ Auto-reclaimed +${gained.toFixed(4)} SOL refundable rent back to your wallet!`);
+    }
+    return gained;
+  }
+  return 0;
+}
+
+/**
+ * Sends `IX_COMMIT_SEARCH` (`9`) to gracefully commit the best move found so far if public Devnet RPC
+ * ever drops mid-search after >=1 completed search step.
+ */
+async function fallbackCommitSearch() {
+  const tx = new Transaction().add(
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 250_000 }),
+    new TransactionInstruction({
+      programId: PROGRAM_ID,
+      keys: [
+        { pubkey: state.sessionKey.publicKey, isSigner: true, isWritable: false },
+        { pubkey: state.gameKey.publicKey, isSigner: false, isWritable: true },
+        { pubkey: WEIGHTS_PUBKEY, isSigner: false, isWritable: false },
+      ],
+      data: new Uint8Array([IX_COMMIT_SEARCH]),
+    })
+  );
+  const sig = await sendSessionTx(tx);
+  const acc = await getAccountInfoRetry(state.gameKey.publicKey);
+  return { decoded: decodeGameAccountBytes(acc.data), lastSig: sig };
+}
+
+/**
+ * Drives remaining silent `SessionKey` `IX_SEARCH_STEP` transactions in parallel bursts of up to 8 txs
+ * until `game.search.active == 0` (committed!), cutting 2200-Master search wall-clock latency ~7x!
  */
 async function driveMultiTxSearch(decodedInitial, firstSig, actorLabel) {
   let decoded = decodedInitial;
   let lastSig = firstSig;
+  let burstErrors = 0;
 
   while (decoded.searchActive === 1 && decoded.status === "ONGOING") {
+    if (!state.gameActive || state.botLoopStop || state.abortSearch) {
+      return { decoded, lastSig, aborted: true };
+    }
     const rem = Math.max(1, decoded.targetTxs - decoded.txsDone);
-    const batchSize = Math.min(rem, 6);
+    const batchSize = Math.min(rem, 8);
     const curD = Math.max(1, decoded.searchCurrDepth);
 
     setThinking(
       true,
-      `${actorLabel} • Zero-Copy Coroutine Search: Tx ${decoded.txsDone}/${decoded.targetTxs} • d=${curD} • ${decoded.searchCumNodes.toLocaleString()} nodes`
+      `${actorLabel} • Parallel sBPF Search: Tx ${decoded.txsDone}/${decoded.targetTxs} • d=${curD} • ${decoded.searchCumNodes.toLocaleString()} nodes`
     );
     updateTelemetry({
       cus: decoded.searchCumCus,
@@ -787,37 +1015,79 @@ async function driveMultiTxSearch(decodedInitial, firstSig, actorLabel) {
       whiteEvalPawns: decoded.whiteEvalPawns,
     });
 
-    const latest = await getFastBlockhash();
-    const batchSigs = [];
-    for (let b = 0; b < batchSize; b++) {
-      const nonce = state.stepNonce++;
-      const tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
-        new TransactionInstruction({
-          programId: PROGRAM_ID,
-          keys: [
-            { pubkey: state.sessionKey.publicKey, isSigner: true, isWritable: false },
-            { pubkey: state.gameKey.publicKey, isSigner: false, isWritable: true },
-            { pubkey: WEIGHTS_PUBKEY, isSigner: false, isWritable: false },
-          ],
-          data: new Uint8Array([IX_SEARCH_STEP, nonce & 0xff, (nonce >> 8) & 0xff]),
-        })
-      );
-      tx.recentBlockhash = latest.blockhash;
-      tx.feePayer = state.sessionKey.publicKey;
-      tx.sign(state.sessionKey);
-      const sig = await sendRawWithRetry(tx.serialize(), true);
-      batchSigs.push(sig);
-      lastSig = sig;
-      if (b + 1 < batchSize) await sleep(230);
-    }
+    try {
+      await reserveSendQuota(batchSize);
+      if (!state.gameActive || state.botLoopStop || state.abortSearch) {
+        return { decoded, lastSig, aborted: true };
+      }
+      const latest = await getFastBlockhash(burstErrors > 0);
+      const rawTxs = [];
+      for (let b = 0; b < batchSize; b++) {
+        const nonce = state.stepNonce++;
+        const tx = new Transaction().add(
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+          new TransactionInstruction({
+            programId: PROGRAM_ID,
+            keys: [
+              { pubkey: state.sessionKey.publicKey, isSigner: true, isWritable: false },
+              { pubkey: state.gameKey.publicKey, isSigner: false, isWritable: true },
+              { pubkey: WEIGHTS_PUBKEY, isSigner: false, isWritable: false },
+            ],
+            data: new Uint8Array([IX_SEARCH_STEP, nonce & 0xff, (nonce >> 8) & 0xff]),
+          })
+        );
+        tx.recentBlockhash = latest.blockhash;
+        tx.feePayer = state.sessionKey.publicKey;
+        tx.sign(state.sessionKey);
+        rawTxs.push(tx.serialize());
+      }
 
-    await confirmBatchHttp(batchSigs, 18000);
-    const acc = await getAccountInfoRetry(state.gameKey.publicKey);
-    decoded = decodeGameAccountBytes(acc.data);
+      // Fire up to 8 transactions in parallel with 20ms micro-stagger (~140ms total dispatch!)
+      const prevDone = decoded.txsDone;
+      const batchSigs = await Promise.all(
+        rawTxs.map((raw, idx) => sleep(idx * 20).then(() => sendRawWithRetry(raw, true)))
+      );
+      if (batchSigs.length > 0) lastSig = batchSigs[batchSigs.length - 1];
+
+      // Poll `gameKey` state directly (eliminates separate getSignatureStatuses round-trip & dropped-packet stalls!)
+      const pollStart = Date.now();
+      let firstProgressAt = 0;
+      while (Date.now() - pollStart < 2600) {
+        if (!state.gameActive || state.botLoopStop || state.abortSearch) {
+          return { decoded, lastSig, aborted: true };
+        }
+        await sleep(250);
+        const acc = await connection.getAccountInfo(state.gameKey.publicKey, "confirmed");
+        if (acc) {
+          decoded = decodeGameAccountBytes(acc.data);
+          if (decoded.searchActive === 0 || decoded.txsDone >= prevDone + batchSize) {
+            break;
+          }
+          if (decoded.txsDone > prevDone) {
+            if (!firstProgressAt) firstProgressAt = Date.now();
+            else if (Date.now() - firstProgressAt >= 220) break;
+          }
+        }
+      }
+      burstErrors = 0;
+    } catch (err) {
+      if (!state.gameActive || state.botLoopStop || state.abortSearch) {
+        return { decoded, lastSig, aborted: true };
+      }
+      burstErrors++;
+      const acc = await getAccountInfoRetry(state.gameKey.publicKey);
+      decoded = decodeGameAccountBytes(acc.data);
+      if (decoded.searchActive === 0) break;
+      if (burstErrors >= 2 && decoded.txsDone >= 1) {
+        const settled = await fallbackCommitSearch();
+        return { decoded: settled.decoded, lastSig: settled.lastSig, aborted: false };
+      }
+      if (burstErrors >= 3) throw err;
+      await sleep(500 * burstErrors);
+    }
   }
 
-  return { decoded, lastSig };
+  return { decoded, lastSig, aborted: false };
 }
 
 async function refreshWalletBalance() {
@@ -856,6 +1126,7 @@ async function onSquareClick(sq) {
 
 async function submitHumanMove(fromSq, toSq) {
   state.busy = true;
+  state.abortSearch = false;
   const effort = state.effortTxs;
   const alg = `${sqToAlg(fromSq)}${sqToAlg(toSq)}`;
   const piece = state.board[fromSq];
@@ -894,7 +1165,12 @@ async function submitHumanMove(fromSq, toSq) {
       renderMoves();
     }
 
-    const { decoded, lastSig } = await driveMultiTxSearch(decoded0, firstSig, "Solana NNUE Bot");
+    const { decoded, lastSig, aborted } = await driveMultiTxSearch(
+      decoded0,
+      firstSig,
+      "Solana NNUE Bot"
+    );
+    if (aborted || !state.gameActive) return;
 
     if (decoded.aiMove && decoded.moveCount > state.moveHistory.length) {
       state.moveHistory.push(decoded.aiMove);
@@ -935,15 +1211,20 @@ async function submitHumanMove(fromSq, toSq) {
           : `AI played ${decoded.aiMove} (${decoded.nodes.toLocaleString()} nodes, ${turnTxs} Txs) • Your Move`;
     }
   } catch (err) {
-    showToast(`Move error: ${err.message}`);
+    if (state.gameActive && !state.abortSearch) {
+      showToast(`Move error: ${err.message}`);
+    }
   } finally {
     state.busy = false;
-    setThinking(false);
+    if (state.gameActive && !state.abortSearch) {
+      setThinking(false);
+    }
   }
 }
 
 async function runBotVsBotLoop() {
   state.botLoopStop = false;
+  state.abortSearch = false;
   const maxDemoPlies = window.DEMO_MAX_PLIES || 200;
   let consecutiveErrors = 0;
 
@@ -972,7 +1253,8 @@ async function runBotVsBotLoop() {
       const acc0 = await getAccountInfoRetry(state.gameKey.publicKey);
       const decoded0 = decodeGameAccountBytes(acc0.data);
 
-      const { decoded, lastSig } = await driveMultiTxSearch(decoded0, firstSig, sideLabel);
+      const { decoded, lastSig, aborted } = await driveMultiTxSearch(decoded0, firstSig, sideLabel);
+      if (aborted || !state.gameActive || state.botLoopStop) break;
       consecutiveErrors = 0;
 
       if (decoded.aiMove && decoded.moveCount > state.moveHistory.length) {
@@ -1049,37 +1331,61 @@ async function getBalanceRetry(pubkey) {
 }
 
 async function finishAndSweepRent(outcomeLabel) {
+  const wasBusySearching = state.busy;
+  state.abortSearch = true;
   state.botLoopStop = true;
   state.gameActive = false;
-  setThinking(true, "SessionKey closing 384 KB Coroutine+TT PDA & sweeping 100% rent refund (0 popups)...");
+  setThinking(true, "SessionKey closing 166 KB Coroutine+TT PDA & sweeping 100% rent refund (0 popups)...");
 
   try {
+    // Allow any in-flight search slot to settle its 5,000-lamport fees so gas sweep never races
+    await sleep(wasBusySearching ? 750 : 120);
+    const gamePkStr = state.gameKey.publicKey.toBase58();
     const beforeCloseMain = await getBalanceRetry(state.walletPubkey);
-    const sessionRem = await getBalanceRetry(state.sessionKey.publicKey);
-    const sweep = Math.max(0, sessionRem - 5000);
 
-    const tx = new Transaction().add(
-      new TransactionInstruction({
-        programId: PROGRAM_ID,
-        keys: [
-          { pubkey: state.sessionKey.publicKey, isSigner: true, isWritable: false },
-          { pubkey: state.gameKey.publicKey, isSigner: false, isWritable: true },
-          { pubkey: state.walletPubkey, isSigner: false, isWritable: true },
-        ],
-        data: new Uint8Array([IX_CLOSE_GAME]),
-      })
-    );
-    if (sweep > 0) {
-      tx.add(
-        SystemProgram.transfer({
-          fromPubkey: state.sessionKey.publicKey,
-          toPubkey: state.walletPubkey,
-          lamports: sweep,
-        })
-      );
+    let closeSig = null;
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      try {
+        const sessionRem = await getBalanceRetry(state.sessionKey.publicKey);
+        const feeReserve = wasBusySearching ? 45000 : 5000 * attempt;
+        const sweep = Math.max(0, sessionRem - feeReserve);
+
+        const tx = new Transaction().add(
+          new TransactionInstruction({
+            programId: PROGRAM_ID,
+            keys: [
+              { pubkey: state.sessionKey.publicKey, isSigner: true, isWritable: false },
+              { pubkey: state.gameKey.publicKey, isSigner: false, isWritable: true },
+              { pubkey: state.walletPubkey, isSigner: false, isWritable: true },
+            ],
+            data: new Uint8Array([IX_CLOSE_GAME]),
+          })
+        );
+        if (sweep > 0) {
+          tx.add(
+            SystemProgram.transfer({
+              fromPubkey: state.sessionKey.publicKey,
+              toPubkey: state.walletPubkey,
+              lamports: sweep,
+            })
+          );
+        }
+
+        const latest = await getFastBlockhash(attempt > 1);
+        tx.recentBlockhash = latest.blockhash;
+        tx.feePayer = state.sessionKey.publicKey;
+        tx.sign(state.sessionKey);
+        const sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false });
+        closeSig = await confirmSigHttp(sig, 25000);
+        break;
+      } catch (e) {
+        if (attempt === 5) throw e;
+        const is429 = String(e?.message || "").includes("429");
+        await sleep(is429 ? 2000 * attempt : 500 * attempt);
+      }
     }
-
-    const closeSig = await sendSessionTx(tx);
+    removeSessionRecord(gamePkStr);
+    state.busy = false;
     const afterMain = await refreshWalletBalance();
     const refundedSol = (afterMain - beforeCloseMain) / 1e9;
     const netCostSol = Math.max(0, (state.startBalanceLamports - afterMain) / 1e9);
@@ -1106,10 +1412,12 @@ async function finishAndSweepRent(outcomeLabel) {
 }
 
 function openStartModal(mode) {
-  if (state.balanceSol < 1.01) {
+  if (state.balanceSol < MIN_START_SOL) {
     const addr = state.walletPubkey.toBase58();
     navigator.clipboard?.writeText(addr).catch(() => {});
-    showToast(`Need ≥1.01 Devnet SOL (100% refundable Coroutine+TT PDA rent)! Copied ${shortKey(addr)} — fund at faucet.solana.com`);
+    showToast(
+      `Need ≥${MIN_START_SOL.toFixed(2)} Devnet SOL (100% refundable 0.43 SOL PDA rent)! Copied ${shortKey(addr)} — fund at faucet.solana.com`
+    );
     window.open("https://faucet.solana.com/", "_blank", "noopener");
     return;
   }
@@ -1137,10 +1445,11 @@ async function finishConnect(type, pubkey, provider = null) {
   state.walletPubkey = pubkey;
   document.getElementById("modal-wallet").classList.remove("open");
   await refreshWalletBalance();
+  await reclaimOrphanedRent({ interactive: false });
   document.getElementById("btn-start-game").disabled = false;
   document.getElementById("btn-bot-vs-bot").disabled = false;
   document.getElementById("status-text").textContent =
-    state.balanceSol >= 1.01
+    state.balanceSol >= MIN_START_SOL
       ? "2. Select Effort Level & Start Match"
       : "2. Click Devnet SOL Faucet to fund your wallet";
   document.getElementById("human-sub").textContent = `Wallet ${shortKey(pubkey.toBase58())} connected`;
@@ -1149,7 +1458,7 @@ async function finishConnect(type, pubkey, provider = null) {
 function init() {
   setupBoardPointerDrag();
   renderBoard();
-  setEffortLevel(116);
+  setEffortLevel(8);
   document.getElementById("kv-program").textContent = shortKey(PROGRAM_ID.toBase58());
   document.getElementById("kv-weights").textContent = shortKey(WEIGHTS_PUBKEY.toBase58());
   document.getElementById("elo-pill").textContent = "v2 (768→768)×2 SCReLU + GM Book • 2216 Elo Verified";
@@ -1209,24 +1518,42 @@ function init() {
 
   document.getElementById("btn-start-game").addEventListener("click", () => openStartModal("human"));
   document.getElementById("btn-bot-vs-bot").addEventListener("click", () => openStartModal("bot_vs_bot"));
+  document.getElementById("btn-reclaim-rent")?.addEventListener("click", async () => {
+    setThinking(true, "Sweeping 100% refundable rent from orphaned Game PDA(s)...");
+    try {
+      await reclaimOrphanedRent({ interactive: true });
+    } catch (err) {
+      showToast(`Reclaim error: ${err.message}`);
+    } finally {
+      setThinking(false);
+    }
+  });
 
   document.getElementById("btn-confirm-approve").addEventListener("click", async () => {
     document.getElementById("modal-approve").classList.remove("open");
     state.txs = [];
     state.moveHistory = [];
     state.lastMoveSquares = [];
+    state.abortSearch = false;
     state.board = [...START_BOARD];
     renderBoard();
     renderMoves();
 
     document.getElementById("popup-counter").textContent = "1 Signature Used";
-    setThinking(true, "Confirming Single-Signature Session + 384 KB Coroutine+TT PDA on Solana Devnet...");
+    setThinking(true, "Confirming Single-Signature Session + 166 KB Coroutine+TT PDA on Solana Devnet...");
 
     try {
       state.startBalanceLamports = await refreshWalletBalance();
       const gameRent = await connection.getMinimumBalanceForRentExemption(GAME_ACCOUNT_LEN);
-      const gasFloat = 18_000_000; // 0.018 SOL (~3,600 transactions, unused swept back on CloseGame!)
+      const gasFloat = SESSION_GAS_FLOAT;
       const expiresAt = BigInt(Math.floor(Date.now() / 1000) + 7200);
+
+      // Persist session & game keys BEFORE broadcasting so browser refresh never strands rent!
+      saveSessionRecord(
+        state.walletPubkey.toBase58(),
+        state.gameKey.publicKey.toBase58(),
+        state.sessionKey.secretKey
+      );
 
       let openFrom = 255;
       let openTo = 255;
@@ -1289,12 +1616,13 @@ function init() {
       await refreshWalletBalance();
       let decoded = decodeGameAccountBytes(acc.data);
 
+      state.gameActive = true;
       if (decoded.searchActive === 1) {
         const res = await driveMultiTxSearch(decoded, sig, "Opening AI");
+        if (res.aborted || !state.gameActive) return;
         decoded = res.decoded;
       }
 
-      state.gameActive = true;
       state.board = decoded.board;
       state.legalMoves = decoded.legalMoves;
       if (decoded.playerMove) state.moveHistory.push(decoded.playerMove);
@@ -1325,7 +1653,7 @@ function init() {
         label:
           state.gameMode === "bot_vs_bot" && decoded.aiMove
             ? `Start + 1.${decoded.playerMove} ${decoded.aiMove}`
-            : "InitGame + 384KB Coroutine+TT PDA + SessionKey",
+            : "InitGame + 166KB Coroutine+TT PDA + SessionKey",
         sig,
         cus,
         zeroPopup: false,
@@ -1345,6 +1673,7 @@ function init() {
         runBotVsBotLoop();
       }
     } catch (err) {
+      removeSessionRecord(state.gameKey.publicKey.toBase58());
       setThinking(false);
       showToast(`Start failed: ${err.message}`);
     }

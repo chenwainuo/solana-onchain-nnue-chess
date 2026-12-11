@@ -116,7 +116,7 @@
         </div>
         <div class="kv-row">
           <span class="kv-label">Persistent On-Chain TT</span>
-          <span class="kv-val green">64 KB TT + 32 KB EvalCache</span>
+          <span class="kv-val green">32 KB TT + 16 KB EvalCache</span>
         </div>
         <div class="kv-row">
           <span class="kv-label">SIMD Optimization</span>
@@ -174,27 +174,31 @@
       <div class="effort-card">
         <div class="card-title" style="margin-bottom: 6px">
           <span>On-Chain Effort Level</span>
-          <span id="effort-desc" style="color: var(--sol-green); font-size: 11px">2216 Elo Master (Max • ~10k Nodes)</span>
+          <span id="effort-desc" style="color: var(--sol-green); font-size: 11px">High (8 Txs • ~2.0s • ~1920 Elo)</span>
         </div>
         <div class="effort-grid" id="effort-grid">
-          <button class="effort-btn" data-txs="1" title="1 Solana Tx/Move (~1.2M CUs • 1440 Stockfish UCI_Elo)">
+          <button class="effort-btn" data-txs="1" title="1 Solana Tx/Move (~1.18M CUs • ~0.6s • 1540 Stockfish UCI_Elo)">
             <span class="eff-name">⚡ Low</span>
-            <span class="eff-sub">1 Tx • 1440</span>
+            <span class="eff-sub">1 Tx • ~0.6s</span>
           </button>
-          <button class="effort-btn" data-txs="6" title="6 Chained Txs/Move (~7.2M CUs • 1771 Stockfish UCI_Elo)">
+          <button class="effort-btn" data-txs="4" title="4 Parallel-Pipelined Txs/Move (1 Burst • ~1.3s • 1770 Stockfish UCI_Elo)">
             <span class="eff-name">⚔️ Med</span>
-            <span class="eff-sub">6 Tx • 1771</span>
+            <span class="eff-sub">4 Tx • ~1.3s</span>
           </button>
-          <button class="effort-btn" data-txs="24" title="24 Chained Txs/Move (~28M CUs • 2012 Stockfish UCI_Elo)">
+          <button class="effort-btn active" data-txs="8" title="8 Parallel-Pipelined Txs/Move (1 Burst • ~2.0s • ~1920 Elo Fast Default)">
             <span class="eff-name">🔥 High</span>
-            <span class="eff-sub">24 Tx • 2012</span>
+            <span class="eff-sub">8 Tx • ~2.0s</span>
           </button>
-          <button class="effort-btn active" data-txs="116" title="Max Effort Zero-Copy Coroutine (~10,100 Nodes • 2216 Stockfish UCI_Elo)">
+          <button class="effort-btn" data-txs="24" title="24 Parallel-Pipelined Txs/Move (3 Bursts of 8 • ~7s • 2012–2200 Master)">
             <span class="eff-name">👑 Max</span>
-            <span class="eff-sub">Max • 2216</span>
+            <span class="eff-sub">24 Tx • Master</span>
           </button>
         </div>
       </div>
+
+      <button class="btn btn-secondary" id="btn-reclaim-rent" style="display: none; border-color: rgba(20, 241, 149, 0.55); background: rgba(20, 241, 149, 0.14); color: var(--sol-green); font-weight: 800">
+        ♻️ Reclaim Refundable Rent
+      </button>
 
       <div style="display: flex; flex-direction: column; gap: 8px" id="start-controls">
         <button class="btn btn-primary" id="btn-start-game" disabled>
@@ -291,12 +295,12 @@
       </div>
       <div class="ix-box">
         <div class="ix-line">
-          <span style="color: var(--text-muted)">1. Create 384KB Coroutine+TT PDA</span>
-          <span style="color: var(--sol-green); font-family: monospace">0.98960 SOL (Refundable)</span>
+          <span style="color: var(--text-muted)">1. Create 166KB Coroutine+TT PDA</span>
+          <span style="color: var(--sol-green); font-family: monospace">0.42885 SOL (Refundable)</span>
         </div>
         <div class="ix-line">
           <span style="color: var(--text-muted)">2. Multi-Tx Session Gas Float</span>
-          <span style="color: var(--sol-cyan); font-family: monospace">0.01800 SOL (Swept Back)</span>
+          <span style="color: var(--sol-cyan); font-family: monospace">0.01000 SOL (Swept Back)</span>
         </div>
         <div class="ix-line">
           <span style="color: var(--text-muted)">3. Delegate Move-Only Key</span>

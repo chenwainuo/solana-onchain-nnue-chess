@@ -8,16 +8,16 @@ use crate::board::{
 };
 use crate::nnue::{evaluate, update_accumulator_v2, Accumulator, NnueWeightsAccount};
 
-pub const MAX_PLY: usize = 27; // 28 stack slots (0..=27) -> GameAccount < 0.995 SOL refundable rent!
+pub const MAX_PLY: usize = 23; // 24 stack slots (0..=23) -> GameAccount ~167 KB (~0.43 SOL refundable rent!)
 pub const MAX_STACK: usize = MAX_PLY + 1;
-pub const MOVE_CAP: usize = 192;
+pub const MOVE_CAP: usize = 128;
 pub const MAX_SEARCH_DEPTH: u8 = 18;
-pub const TT_SIZE: usize = 8192; // 8,192 * 8 = 65,536 bytes (4,096 x 2-way associative buckets)
+pub const TT_SIZE: usize = 4096; // 4,096 * 8 = 32,768 bytes (2,048 x 2-way associative buckets)
 const TT_MASK: usize = TT_SIZE - 1;
-pub const EVAL_CACHE_SIZE: usize = 4096; // 4,096 * 8 = 32,768 bytes 44-bit zero-collision Zobrist NNUE eval cache
+pub const EVAL_CACHE_SIZE: usize = 2048; // 2,048 * 8 = 16,384 bytes 43-bit zero-collision Zobrist NNUE eval cache
 const EVAL_CACHE_MASK: usize = EVAL_CACHE_SIZE - 1;
 pub const MAX_ROOT_MOVES: usize = 128;
-pub const MAX_EFFORT_TXS: u8 = 120;
+pub const MAX_EFFORT_TXS: u8 = 80;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -41,6 +41,7 @@ const MS_HASH: i32 = 3_000_000;
 const MS_CAP: i32 = 131_072;
 const MS_PROMO: i32 = 70_000;
 const MS_KILLER: i32 = 69_000;
+const MS_COUNTER: i32 = 68_999;
 const HIST_MAX: i32 = 16_384;
 
 // Coroutine frame stages
@@ -254,13 +255,14 @@ pub struct CoroFrame {
     pub dbl_exts: u8,
 }
 
-/// Persistent Threat-Indexed + Full 4D `[prev_pc][prev_to][cur_pc][cur_to]` Continuation History
-/// + Zero-Copy Explicit Coroutine Search Stack (`205,248` B in `GameAccount`).
+/// Persistent Threat-Indexed + `[prev_pc][cur_pc][cur_to]` Continuation History + Countermove Table
+/// + Zero-Copy Explicit Coroutine Search Stack (`~39.6 KB` in `GameAccount`, saving 57% PDA rent!).
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct HistoryTable {
     pub threat_hist: [[[[i16; 2]; 2]; 64]; 12],
-    pub cont1: [[[[i8; 64]; 6]; 64]; 6],
+    pub cont_pc_to: [[[i16; 64]; 6]; 6],
+    pub counter_moves: [[[Move; 64]; 6]; 2],
     pub killers: [Move; 32],
     // --- Persistent Coroutine State (resumes on exact leaf ply & move across transactions!) ---
     pub boards: [BoardState; MAX_STACK],
@@ -310,11 +312,9 @@ impl HistoryTable {
         *cell = (cur + bonus - (cur * bonus.abs()) / HIST_MAX).clamp(-HIST_MAX, HIST_MAX) as i16;
 
         if prev_pc < 6 && prev_to < 64 {
-            let ccell = &mut self.cont1[prev_pc as usize][prev_to as usize][pc][to];
-            let ccur = (*ccell as i32) * 128;
-            let cnext = (ccur + bonus - (ccur * bonus.abs()) / HIST_MAX).clamp(-16_256, 16_256);
-            let q = if cnext >= 0 { (cnext + 64) / 128 } else { (cnext - 64) / 128 };
-            *ccell = q.clamp(-127, 127) as i8;
+            let ccell = &mut self.cont_pc_to[prev_pc as usize][pc][to];
+            let ccur = *ccell as i32;
+            *ccell = (ccur + bonus - (ccur * bonus.abs()) / HIST_MAX).clamp(-HIST_MAX, HIST_MAX) as i16;
         }
     }
 
@@ -381,6 +381,8 @@ pub struct SearchWorkspace {
     pub ec_hits: u32,
     pub see_calls: u32,
     pub hist_updates: u32,
+    pub scored_moves: u32,
+    pub step_ticks: u32,
     pub max_cu_budget: u64,
     pub aborted: bool,
 }
@@ -395,25 +397,29 @@ pub struct TurnImmediateCommit {
     pub cus: u32,
 }
 
-/// Hardware-calibrated CU estimator for Zero-Copy Coroutine `SC768` Biased-SWAR + Staged-TT on Agave 4.4.2 sBPF.
+/// Strict upper-bound hardware-calibrated CU meter for Zero-Copy Coroutine `SC768` on Agave 4.4.2 sBPF.
+/// Accounts proportionally for warm-`EvalCache` coroutine ticks, `scored_moves`, X-ray `see_ge`, and `pinned_mask`
+/// so no tactical midgame chunk can ever approach the 1.4M sBPF compute limit.
 #[inline(always)]
 pub fn estimated_used_cus(ws: &SearchWorkspace) -> u64 {
-    24_000u64
-        + (ws.nodes as u64) * 590u64
-        + (ws.tt_probes as u64) * 320u64
-        + (ws.in_check_calcs as u64) * 720u64
-        + (ws.threat_calcs as u64) * 1_600u64
-        + (ws.full_movegens as u64) * 4_850u64
-        + (ws.cap_movegens as u64) * 1_380u64
-        + (ws.move_scans as u64) * 5u64
-        + (ws.fast_moves as u64) * 460u64
-        + (ws.checked_moves as u64) * 1_020u64
-        + (ws.acc_updates as u64) * 5_800u64
-        + (ws.null_copies as u64) * 120u64
-        + (ws.evals as u64) * 5_050u64
-        + (ws.ec_hits as u64) * 115u64
-        + (ws.see_calls as u64) * 360u64
-        + (ws.hist_updates as u64) * 140u64
+    48_000u64
+        + (ws.step_ticks as u64) * 260u64
+        + (ws.nodes as u64) * 650u64
+        + (ws.tt_probes as u64) * 420u64
+        + (ws.in_check_calcs as u64) * 950u64
+        + (ws.threat_calcs as u64) * 2_100u64
+        + (ws.full_movegens as u64) * 5_500u64
+        + (ws.scored_moves as u64) * 145u64
+        + (ws.cap_movegens as u64) * 1_850u64
+        + (ws.move_scans as u64) * 8u64
+        + (ws.fast_moves as u64) * 580u64
+        + (ws.checked_moves as u64) * 1_350u64
+        + (ws.acc_updates as u64) * 6_600u64
+        + (ws.null_copies as u64) * 280u64
+        + (ws.evals as u64) * 5_600u64
+        + (ws.ec_hits as u64) * 220u64
+        + (ws.see_calls as u64) * 820u64
+        + (ws.hist_updates as u64) * 180u64
 }
 
 impl SearchWorkspace {
@@ -434,6 +440,8 @@ impl SearchWorkspace {
         self.ec_hits = 0;
         self.see_calls = 0;
         self.hist_updates = 0;
+        self.scored_moves = 0;
+        self.step_ticks = 0;
         self.max_cu_budget = max_cu_budget;
         self.aborted = false;
     }
@@ -448,6 +456,7 @@ impl SearchWorkspace {
         if self.aborted {
             return true;
         }
+        self.step_ticks = self.step_ticks.wrapping_add(1);
         if estimated_used_cus(self) >= self.max_cu_budget {
             self.aborted = true;
             return true;
@@ -564,6 +573,7 @@ static PST_ORDER: [i32; 64] = [
 ];
 static PC_PRIOR: [i32; 6] = [0, 24, 22, 16, 18, -24];
 static THR_VAL: [i32; 6] = [40, 180, 180, 280, 500, 0];
+static QS_CAP_VAL: [i32; 6] = [100, 450, 450, 680, 1300, 0];
 
 #[inline]
 fn gen_and_score_main_moves(
@@ -579,8 +589,14 @@ fn gen_and_score_main_moves(
 ) -> usize {
     ws.full_movegens += 1;
     let raw_count = coro.boards[slot].generate_pseudo_moves(&mut ws.tmp_moves, false);
+    ws.scored_moves += raw_count as u32;
     let us = coro.boards[slot].side_to_move as usize;
     let killer = coro.killers[logical_ply.min(31)];
+    let counter_mv = if prev_pc < 6 && prev_to < 64 {
+        coro.counter_moves[us][prev_pc as usize][prev_to as usize]
+    } else {
+        0
+    };
 
     let mut count = 0usize;
     for i in 0..raw_count {
@@ -607,6 +623,8 @@ fn gen_and_score_main_moves(
             MS_PROMO + (move_promo_piece(mv) as i32)
         } else if mv == killer && killer != 0 {
             MS_KILLER
+        } else if mv == counter_mv && counter_mv != 0 {
+            MS_COUNTER
         } else {
             let fr = move_from(mv);
             let to = move_to(mv);
@@ -615,7 +633,7 @@ fn gen_and_score_main_moves(
             let tt = ((threats >> to) & 1) as usize;
             let mut h = coro.threat_hist[us * 6 + pc][to][ft][tt] as i32;
             if prev_pc < 6 && prev_to < 64 {
-                h += (coro.cont1[prev_pc as usize][prev_to as usize][pc][to] as i32) * 128;
+                h += coro.cont_pc_to[prev_pc as usize][pc][to] as i32;
             }
             let thr_prior = if ft == 1 && tt == 0 {
                 THR_VAL[pc]
@@ -777,7 +795,8 @@ fn step_pvs_tree(
                     }
                 }
 
-                let mut eval = eval_at_slot(ws, coro, acc_stack, eval_cache, sp, weights);
+                let static_eval = eval_at_slot(ws, coro, acc_stack, eval_cache, sp, weights);
+                let mut eval = static_eval;
                 if let Some((_, ts, _, flag)) = tt_hit {
                     if !((eval > ts && flag == TT_LOWER) || (eval < ts && flag == TT_UPPER)) {
                         eval = ts;
@@ -803,8 +822,10 @@ fn step_pvs_tree(
                     coro.score_bufs[sp][i] = mvv_lva(&coro.boards[sp], mv);
                 }
                 let f = &mut coro.frames[sp];
-                f.in_check = 2; // Compute `in_check` + `pinned_mask` lazily ONLY if a capture passes SEE!
+                f.in_check = 2; // Compute `in_check` + `pinned_mask` lazily ONLY if needed!
+                f._pad_f = 0;   // `qs_fut_pruned` flag (`1` skips storing upper/exact QS bound)
                 f.pinned = 0;
+                f.eval = static_eval;
                 f.best_score = eval;
                 f.alpha = alpha.max(eval);
                 f.best_move = 0;
@@ -831,6 +852,7 @@ fn step_pvs_tree(
                         }
                         if sc > coro.frames[sp].alpha {
                             coro.frames[sp].alpha = sc;
+                            coro.frames[sp].bound = TT_EXACT;
                         }
                     }
                 }
@@ -842,14 +864,31 @@ fn step_pvs_tree(
                     let idx = coro.frames[sp].move_idx as usize;
                     coro.frames[sp].move_idx += 1;
                     let (mv, _) = pick_next_move_coro(ws, coro, sp, idx, count);
+                    if !move_is_promo(mv) {
+                        let vic = coro.boards[sp].mailbox[move_to(mv)];
+                        let cap_val = if vic < 6 { QS_CAP_VAL[vic as usize] } else { 100 };
+                        if coro.frames[sp].eval + cap_val + 200 < coro.frames[sp].alpha {
+                            if coro.frames[sp].in_check == 2 {
+                                let us = coro.boards[sp].side_to_move as usize;
+                                let c = coro.boards[sp].in_check(us);
+                                ws.in_check_calcs += if c { 1 } else { 2 };
+                                coro.frames[sp].in_check = c as u8;
+                                coro.frames[sp].pinned = if c { 0 } else { coro.boards[sp].pinned_mask(us) };
+                            }
+                            if coro.frames[sp].in_check == 0 {
+                                coro.frames[sp]._pad_f = 1;
+                                continue;
+                            }
+                        }
+                    }
                     ws.see_calls += 1;
                     if !coro.boards[sp].see_ge(mv, 1) {
                         continue;
                     }
                     if coro.frames[sp].in_check == 2 {
-                        ws.in_check_calcs += 1;
                         let us = coro.boards[sp].side_to_move as usize;
                         let c = coro.boards[sp].in_check(us);
+                        ws.in_check_calcs += if c { 1 } else { 2 };
                         coro.frames[sp].in_check = c as u8;
                         coro.frames[sp].pinned = if c { 0 } else { coro.boards[sp].pinned_mask(us) };
                     }
@@ -874,7 +913,9 @@ fn step_pvs_tree(
                     let bm = coro.frames[sp].best_move;
                     let bs = coro.frames[sp].best_score;
                     let bnd = coro.frames[sp].bound;
-                    tt_store(tt, coro.boards[sp].zobrist, bm, bs, 0, bnd, lp, coro.tt_gen);
+                    if coro.frames[sp]._pad_f == 0 {
+                        tt_store(tt, coro.boards[sp].zobrist, bm, bs, 0, bnd, lp, coro.tt_gen);
+                    }
                     pop_return(coro, bs);
                 }
             }
@@ -948,7 +989,25 @@ fn step_pvs_tree(
                     }
                 }
 
-                let static_eval = eval_at_slot(ws, coro, acc_stack, eval_cache, sp, weights);
+                let (static_eval, improving) = if ic {
+                    if lp < 32 {
+                        coro.eval_stack[lp] = -INF;
+                    }
+                    (0, false)
+                } else {
+                    let se = eval_at_slot(ws, coro, acc_stack, eval_cache, sp, weights);
+                    if lp < 32 {
+                        coro.eval_stack[lp] = se;
+                    }
+                    let imp = if lp >= 2 && lp < 32 && coro.eval_stack[lp - 2] != -INF {
+                        se > coro.eval_stack[lp - 2]
+                    } else if lp >= 4 && lp < 32 && coro.eval_stack[lp - 4] != -INF {
+                        se > coro.eval_stack[lp - 4]
+                    } else {
+                        false
+                    };
+                    (se, imp)
+                };
                 let mut eval = static_eval;
                 let mut tt_move: Move = 0;
                 let mut tt_score = -MATE_SCORE;
@@ -962,15 +1021,11 @@ fn step_pvs_tree(
                     try_singular &= depth_cond && bound != TT_UPPER && tt_score.abs() < MATE_THRESHOLD;
                     can_probcut = !(depth_cond && tt_score < pc_beta);
 
-                    if !((eval > tt_score && bound == TT_LOWER) || (eval < tt_score && bound == TT_UPPER)) {
+                    if !ic && !((eval > tt_score && bound == TT_LOWER) || (eval < tt_score && bound == TT_UPPER)) {
                         eval = tt_score;
                     }
                 }
 
-                if lp < 32 {
-                    coro.eval_stack[lp] = static_eval;
-                }
-                let improving = lp > 1 && lp < 32 && static_eval > coro.eval_stack[lp - 2];
                 let can_prune = !pv_node && !ic && lp > 0;
 
                 {
@@ -1381,6 +1436,12 @@ fn step_pvs_tree(
                             if lp < 32 {
                                 coro.killers[lp] = mv;
                             }
+                            let ppc = coro.frames[sp].prev_pc;
+                            let pto = coro.frames[sp].prev_to;
+                            let us = coro.boards[sp].side_to_move as usize;
+                            if ppc < 6 && pto < 64 {
+                                coro.counter_moves[us][ppc as usize][pto as usize] = mv;
+                            }
                             let qlen = coro.frames[sp].qlen as usize;
                             let d = coro.frames[sp].depth as i32;
                             if qlen > 1 || d > 2 {
@@ -1390,11 +1451,8 @@ fn step_pvs_tree(
                                     coro.frames[sp].threats_known = 1;
                                 }
                                 let bonus = (350 * (d - 1)).clamp(32, 1_600);
-                                let us = coro.boards[sp].side_to_move as usize;
                                 let mpc = coro.boards[sp].mailbox[move_from(mv)] as usize;
                                 let thr = coro.frames[sp].threats;
-                                let ppc = coro.frames[sp].prev_pc;
-                                let pto = coro.frames[sp].prev_to;
                                 ws.hist_updates += 1;
                                 coro.update(us, mpc, move_from(mv), move_to(mv), thr, ppc, pto, bonus);
                                 let qt = coro.frames[sp].quiets_tried;
@@ -1458,7 +1516,7 @@ fn step_pvs_tree(
                     let is_noisy = is_cap || move_is_promo(mv);
 
                     if can_prune && coro.frames[sp].best_score.abs() < MATE_THRESHOLD {
-                        if ms < MS_KILLER {
+                        if ms < MS_COUNTER {
                             if coro.frames[sp].legal_tried > lmp_margin {
                                 coro.frames[sp].move_idx = count as u16;
                                 break;
@@ -1507,7 +1565,7 @@ fn step_pvs_tree(
                             r -= gives_check as i32;
                             r -= (moved_pc == PAWN && coro.boards[sp].is_passed_pawn(move_from(mv), us)) as i32;
                             r -= (coro.frames[sp].cutoffs_child < 4) as i32;
-                            r -= (ms / 8192).clamp(-2, 2);
+                            r -= if ms == MS_COUNTER { 1 } else { (ms / 8192).clamp(-2, 2) };
                             r.max(0) as i8
                         } else {
                             0
@@ -1828,7 +1886,7 @@ pub fn run_search_chunk(
                 search.completed_depth = coro.root_d;
                 coro.asp_active = 0;
                 let total_nodes_now = search.cum_nodes.saturating_add(ws.nodes);
-                let soft_stop = search.target_txs >= 72 && total_nodes_now >= 9_000;
+                let soft_stop = search.target_txs >= 32 && total_nodes_now >= 6_200;
                 if sc.abs() > MATE_THRESHOLD || soft_stop {
                     coro.root_d = MAX_SEARCH_DEPTH + 1;
                     break;

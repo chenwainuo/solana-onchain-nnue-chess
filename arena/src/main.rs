@@ -1,7 +1,7 @@
 //! Native Elo Arena executing the EXACT on-chain Pinocchio v2 sBPF engine (`board.rs`, `nnue.rs`, `search.rs`)
 //! across Effort Levels (`1 Tx`, `5 Tx`, `12 Tx`, `16 Tx`) against Stockfish 14.1 (`UCI_Elo 1500..2200`).
 
-#![allow(dead_code)]
+#![allow(dead_code, unexpected_cfgs)]
 
 #[path = "../../program/src/board.rs"]
 mod board;
@@ -29,8 +29,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-const PLAY_MOVE_CU_BUDGET: u64 = 1_155_000;
-const SEARCH_STEP_CU_BUDGET: u64 = 1_195_000;
+const PLAY_MOVE_CU_BUDGET: u64 = 1_200_000;
+const SEARCH_STEP_CU_BUDGET: u64 = 1_250_000;
 
 fn sq_to_alg(sq: usize) -> String {
     format!("{}{}", (b'a' + (sq as u8 & 7)) as char, (b'1' + ((sq as u8) >> 3)) as char)
@@ -484,15 +484,15 @@ fn main() {
         (1, 1450),
         (1, 1650),
         (1, 1850),
-        (6, 1750),
-        (6, 1900),
-        (6, 2050),
-        (24, 1900),
-        (24, 2050),
-        (24, 2200),
-        (116, 2050),
-        (116, 2200),
-        (116, 2300),
+        (4, 1750),
+        (4, 1900),
+        (4, 2050),
+        (12, 1900),
+        (12, 2050),
+        (12, 2200),
+        (48, 2050),
+        (48, 2200),
+        (48, 2300),
     ];
 
     let mut handles = Vec::with_capacity(pairs.len() * 2);
@@ -542,7 +542,7 @@ fn main() {
     println!("{}", "-".repeat(80));
 
     let mut tier_jsons = Vec::new();
-    for eff in [1u8, 6u8, 24u8, 116u8] {
+    for eff in [1u8, 4u8, 12u8, 48u8] {
         let sub: Vec<&SeriesResult> = results.iter().filter(|r| r.effort_txs == eff).collect();
         let (mle, ci) = solve_mle_elo(&sub);
         println!(

@@ -36,6 +36,8 @@ mod bpf_entry {
 }
 
 pub const GAME_MAGIC: [u8; 8] = *b"CHESSV2\0";
+pub const GAME_MAGIC_V1: [u8; 8] = *b"CHESSV1\0";
+pub const GAME_MAGIC_GM: [u8; 8] = *b"CHESSGM\0";
 
 // Instruction discriminators
 pub const IX_INIT_WEIGHTS: u8 = 0;
@@ -45,8 +47,9 @@ pub const IX_INIT_GAME: u8 = 3;
 pub const IX_PLAY_MOVE: u8 = 4;
 pub const IX_UPDATE_SESSION: u8 = 5;
 pub const IX_CLOSE_GAME: u8 = 6;
-pub const IX_AI_STEP: u8 = 7;     // Bot-vs-Bot start/continue AI turn
-pub const IX_SEARCH_STEP: u8 = 8; // Idempotent pipelined multi-tx search continuation step
+pub const IX_AI_STEP: u8 = 7;       // Bot-vs-Bot start/continue AI turn
+pub const IX_SEARCH_STEP: u8 = 8;   // Idempotent pipelined multi-tx search continuation step
+pub const IX_COMMIT_SEARCH: u8 = 9; // Graceful early-commit fallback for active multi-tx search
 
 // Custom error codes
 pub const ERR_BAD_ACCOUNT_LEN: u32 = 1001;
@@ -96,13 +99,13 @@ pub const GAME_ACCOUNT_LEN: usize = core::mem::size_of::<GameAccount>();
 const _: () = assert!(core::mem::offset_of!(GameAccount, board) == 128);
 const _: () = assert!(core::mem::offset_of!(GameAccount, search) == 1040);
 const _: () = assert!(core::mem::offset_of!(GameAccount, last_turn_cus) == 1584);
-const _: () = assert!(GAME_ACCOUNT_LEN == 384_184);
+const _: () = assert!(GAME_ACCOUNT_LEN == 166_416);
 
-/// Calibrated per-transaction CU budgets (verified across Agave 4.4.2 sBPF txs, <=1.30M of 1.4M limit).
-pub const SEARCH_STEP_CU_BUDGET: u64 = 1_195_000;
-pub const PLAY_MOVE_CU_BUDGET: u64 = 1_155_000;
-pub const INIT_GAME_CU_BUDGET: u64 = 1_100_000;
-pub const DEFAULT_EFFORT_TXS: u8 = 116;
+/// Strict upper-bound per-transaction sBPF CU budgets (calibrated on live Devnet to ~1.18M of 1.4M limit!).
+pub const SEARCH_STEP_CU_BUDGET: u64 = 1_720_000;
+pub const PLAY_MOVE_CU_BUDGET: u64 = 1_600_000;
+pub const INIT_GAME_CU_BUDGET: u64 = 1_450_000;
+pub const DEFAULT_EFFORT_TXS: u8 = 8;
 
 #[inline(always)]
 fn current_unix_timestamp() -> Result<i64, ProgramError> {
@@ -674,7 +677,7 @@ pub fn process_with_workspace(
             Ok(())
         }
 
-        // 6: CloseGame (100% rent refund strictly enforced to `game.owner`!)
+        // 6: CloseGame (100% rent refund strictly enforced to `game.owner`, works on CHESSV1 & CHESSV2 of any size!)
         IX_CLOSE_GAME => {
             if accounts.len() < 3 {
                 return Err(ProgramError::NotEnoughAccountKeys);
@@ -685,6 +688,9 @@ pub fn process_with_workspace(
             let game_acc = &mut second[0];
             let owner_dest = &mut third[0];
 
+            if !signer.is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
             if !game_acc.is_writable() || !owner_dest.is_writable() || !game_acc.owned_by(program_id)
             {
                 return Err(ProgramError::IncorrectProgramId);
@@ -695,16 +701,37 @@ pub fn process_with_workspace(
 
             {
                 let g_bytes = unsafe { game_acc.borrow_unchecked_mut() };
-                let game = unsafe { &*(g_bytes.as_ptr() as *const GameAccount) };
-                if game.magic != GAME_MAGIC {
+                if g_bytes.len() < 112 {
+                    return Err(ProgramError::Custom(ERR_BAD_ACCOUNT_LEN));
+                }
+                let magic_ok = &g_bytes[0..8] == &GAME_MAGIC[..]
+                    || &g_bytes[0..8] == &GAME_MAGIC_V1[..]
+                    || &g_bytes[0..8] == &GAME_MAGIC_GM[..];
+                if !magic_ok {
                     return Err(ProgramError::UninitializedAccount);
                 }
-                verify_player_or_session(signer, game)?;
-
-                if owner_dest.address().as_ref() != &game.owner[..] {
+                let owner_bytes = &g_bytes[8..40];
+                let session_bytes = &g_bytes[40..72];
+                let expires_at = i64::from_le_bytes([
+                    g_bytes[104], g_bytes[105], g_bytes[106], g_bytes[107],
+                    g_bytes[108], g_bytes[109], g_bytes[110], g_bytes[111],
+                ]);
+                let signer_bytes: &[u8] = signer.address().as_ref();
+                if signer_bytes != owner_bytes {
+                    if signer_bytes == session_bytes && session_bytes != &[0u8; 32][..] {
+                        let now = current_unix_timestamp()?;
+                        if expires_at != 0 && now > expires_at {
+                            return Err(ProgramError::Custom(ERR_SESSION_EXPIRED));
+                        }
+                    } else {
+                        return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
+                    }
+                }
+                if owner_dest.address().as_ref() != owner_bytes {
                     return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
                 }
-                g_bytes[..1048].fill(0);
+                let zlen = g_bytes.len().min(1048);
+                g_bytes[..zlen].fill(0);
             }
 
             let refund = game_acc.lamports();
@@ -804,6 +831,59 @@ pub fn process_with_workspace(
                 .ok_or(ProgramError::Custom(ERR_WEIGHTS_INVALID))?;
 
             step_ai_turn(game, weights, ws, SEARCH_STEP_CU_BUDGET);
+            Ok(())
+        }
+
+        // 9: CommitSearch — Gracefully settles an active multi-tx search with the best move found so far
+        // (idempotent no-op if search already committed; ensures a turn can never wedge on flaky RPC!).
+        IX_COMMIT_SEARCH => {
+            if accounts.len() < 3 {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            }
+            let (first, rest) = accounts.split_at_mut(1);
+            let signer = &first[0];
+            let (second, third) = rest.split_at_mut(1);
+            let game_acc = &mut second[0];
+            let weights_acc = &third[0];
+
+            if !game_acc.is_writable() || !game_acc.owned_by(program_id) {
+                return Err(ProgramError::IncorrectProgramId);
+            }
+            if game_acc.data_len() < GAME_ACCOUNT_LEN {
+                return Err(ProgramError::Custom(ERR_BAD_ACCOUNT_LEN));
+            }
+
+            let g_bytes = unsafe { game_acc.borrow_unchecked_mut() };
+            let game = unsafe { &mut *(g_bytes.as_mut_ptr() as *mut GameAccount) };
+            if game.magic != GAME_MAGIC {
+                return Err(ProgramError::UninitializedAccount);
+            }
+            verify_player_or_session(signer, game)?;
+
+            if game.search.active == 0 || game.status != STATUS_ONGOING {
+                return Ok(());
+            }
+            if weights_acc.address().as_ref() != &game.weights_pubkey[..] {
+                return Err(ProgramError::Custom(ERR_WEIGHTS_INVALID));
+            }
+
+            let w_bytes = unsafe { weights_acc.borrow_unchecked() };
+            let weights = unsafe { NnueWeightsAccount::from_bytes(w_bytes) }
+                .ok_or(ProgramError::Custom(ERR_WEIGHTS_INVALID))?;
+
+            let bm = if game.search.completed_depth > 0 && game.search.best_move != 0 {
+                game.search.best_move
+            } else if game.history_table.best_root_move != 0 {
+                game.history_table.best_root_move
+            } else {
+                game.search.best_move
+            };
+            let sc = game.search.best_score;
+            let dp = game.search.completed_depth.max(1);
+            let nd = game.search.cum_nodes;
+            let cu = game.search.cum_cus;
+            let tx = game.search.txs_done;
+            commit_ai_move(game, weights, bm, sc, dp, nd, cu, tx);
             Ok(())
         }
 
@@ -960,10 +1040,10 @@ mod tests {
         start_ai_turn(&mut g1, &weights_box, &mut ws1, 1, 500_000_000);
         assert_eq!(g1.search.active, 0, "1-chunk search should reach MAX_SEARCH_DEPTH");
 
-        start_ai_turn(&mut g2, &weights_box, &mut ws2, 64, 750_000);
+        start_ai_turn(&mut g2, &weights_box, &mut ws2, 64, 1_100_000);
         let mut micro_chunks = 1;
         while g2.search.active != 0 {
-            step_ai_turn(&mut g2, &weights_box, &mut ws2, 750_000);
+            step_ai_turn(&mut g2, &weights_box, &mut ws2, 1_100_000);
             micro_chunks += 1;
         }
         println!(

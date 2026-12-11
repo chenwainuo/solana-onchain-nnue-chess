@@ -90,6 +90,36 @@ pub const STATUS_DRAW_STALEMATE: u8 = 3;
 pub const STATUS_DRAW_FIFTY_MOVE: u8 = 4;
 pub const STATUS_DRAW_INSUFFICIENT: u8 = 5;
 
+/// Compact 8-byte move delta for lazy King-Bucketed NNUE accumulator updates.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MoveDelta {
+    pub us: u8,          // 0 = WHITE, 1 = BLACK, 255 = null move
+    pub piece: u8,       // moving piece (0..5)
+    pub placed: u8,      // arriving piece at `to` (piece or promo piece)
+    pub from: u8,        // 0..63
+    pub to: u8,          // 0..63
+    pub cap_piece: u8,   // 0..5 or NO_PIECE (255)
+    pub cap_sq: u8,      // 0..63
+    pub castle_rook: u8, // 0 = none, 1 = kingside, 2 = queenside
+}
+
+impl MoveDelta {
+    #[inline(always)]
+    pub const fn null_move() -> Self {
+        Self {
+            us: 255,
+            piece: 0,
+            placed: 0,
+            from: 0,
+            to: 0,
+            cap_piece: NO_PIECE,
+            cap_sq: 0,
+            castle_rook: 0,
+        }
+    }
+}
+
 /// Incremental NNUE 768-feature changes produced by a single chess move.
 #[derive(Clone, Copy)]
 pub struct FeatureDelta {
@@ -329,12 +359,71 @@ const fn build_zobrist() -> ZobristKeys {
     }
 }
 
+const DEBRUIJN_MUL: u64 = 0x03F7_9D71_B4CB_0A89;
+
+const fn build_debruijn_lsb() -> [u8; 64] {
+    let mut t = [0u8; 64];
+    let mut seen = 0u64;
+    let mut i = 0usize;
+    while i < 64 {
+        let idx = (((1u64 << i).wrapping_mul(DEBRUIJN_MUL)) >> 58) as usize;
+        t[idx] = i as u8;
+        seen |= 1u64 << idx;
+        i += 1;
+    }
+    assert!(seen == !0u64);
+    t
+}
+
+const fn build_debruijn_msb() -> [u8; 64] {
+    let mut t = [0u8; 64];
+    let mut seen = 0u64;
+    let mut i = 0usize;
+    while i < 64 {
+        let smeared = if i == 63 { !0u64 } else { (1u64 << (i + 1)) - 1 };
+        let idx = ((smeared.wrapping_mul(DEBRUIJN_MUL)) >> 58) as usize;
+        t[idx] = i as u8;
+        seen |= 1u64 << idx;
+        i += 1;
+    }
+    assert!(seen == !0u64);
+    t
+}
+
+static DEBRUIJN_LSB: [u8; 64] = build_debruijn_lsb();
+static DEBRUIJN_MSB: [u8; 64] = build_debruijn_msb();
+
+/// 5-instruction O(1) De Bruijn bitscan for Solana sBPF (replaces 28-36 CU software ctz/clz!).
+pub trait FastBitScan {
+    fn fast_ctz(self) -> usize;
+    fn fast_msb(self) -> usize;
+}
+
+impl FastBitScan for u64 {
+    #[inline(always)]
+    fn fast_ctz(self) -> usize {
+        let lsb = self & self.wrapping_neg();
+        DEBRUIJN_LSB[(lsb.wrapping_mul(DEBRUIJN_MUL) >> 58) as usize] as usize
+    }
+
+    #[inline(always)]
+    fn fast_msb(mut self) -> usize {
+        self |= self >> 1;
+        self |= self >> 2;
+        self |= self >> 4;
+        self |= self >> 8;
+        self |= self >> 16;
+        self |= self >> 32;
+        DEBRUIJN_MSB[(self.wrapping_mul(DEBRUIJN_MUL) >> 58) as usize] as usize
+    }
+}
+
 #[inline(always)]
 fn pos_ray(dir: usize, sq: usize, occ: u64) -> u64 {
     let attacks = TABLES.rays[dir][sq];
     let blockers = attacks & occ;
     if blockers != 0 {
-        let first = blockers.trailing_zeros() as usize;
+        let first = blockers.fast_ctz();
         attacks ^ TABLES.rays[dir][first]
     } else {
         attacks
@@ -346,7 +435,7 @@ fn neg_ray(dir: usize, sq: usize, occ: u64) -> u64 {
     let attacks = TABLES.rays[dir][sq];
     let blockers = attacks & occ;
     if blockers != 0 {
-        let first = 63 - (blockers.leading_zeros() as usize);
+        let first = blockers.fast_msb();
         attacks ^ TABLES.rays[dir][first]
     } else {
         attacks
@@ -396,7 +485,7 @@ impl BoardState {
         for p in 0..6 {
             let mut bb = b.pieces[p];
             while bb != 0 {
-                let sq = bb.trailing_zeros() as usize;
+                let sq = bb.fast_ctz();
                 bb &= bb - 1;
                 b.mailbox[sq] = p as u8;
             }
@@ -410,7 +499,7 @@ impl BoardState {
         for c in 0..2 {
             let mut bb = self.colors[c];
             while bb != 0 {
-                let sq = bb.trailing_zeros() as usize;
+                let sq = bb.fast_ctz();
                 bb &= bb - 1;
                 let p = self.mailbox[sq] as usize;
                 h ^= ZOBRIST.piece_sq[c][p][sq];
@@ -461,21 +550,21 @@ impl BoardState {
             if promo_pawns != 0 {
                 let mut push = (promo_pawns << 8) & empty;
                 while push != 0 {
-                    let to = push.trailing_zeros() as u8;
+                    let to = push.fast_ctz() as u8;
                     push &= push - 1;
                     out[count] = encode_move(to - 8, to, FLAG_PROMO_Q);
                     count += 1;
                 }
                 let mut cap_l = ((promo_pawns & !0x0101_0101_0101_0101) << 7) & self.colors[BLACK];
                 while cap_l != 0 {
-                    let to = cap_l.trailing_zeros() as u8;
+                    let to = cap_l.fast_ctz() as u8;
                     cap_l &= cap_l - 1;
                     out[count] = encode_move(to - 7, to, FLAG_CAP_PROMO_Q);
                     count += 1;
                 }
                 let mut cap_r = ((promo_pawns & !0x8080_8080_8080_8080) << 9) & self.colors[BLACK];
                 while cap_r != 0 {
-                    let to = cap_r.trailing_zeros() as u8;
+                    let to = cap_r.fast_ctz() as u8;
                     cap_r &= cap_r - 1;
                     out[count] = encode_move(to - 9, to, FLAG_CAP_PROMO_Q);
                     count += 1;
@@ -484,14 +573,14 @@ impl BoardState {
             if target_bb != 0 {
                 let mut cap_l = ((non_promo & !0x0101_0101_0101_0101) << 7) & target_bb;
                 while cap_l != 0 {
-                    let to = cap_l.trailing_zeros() as u8;
+                    let to = cap_l.fast_ctz() as u8;
                     cap_l &= cap_l - 1;
                     out[count] = encode_move(to - 7, to, FLAG_CAPTURE);
                     count += 1;
                 }
                 let mut cap_r = ((non_promo & !0x8080_8080_8080_8080) << 9) & target_bb;
                 while cap_r != 0 {
-                    let to = cap_r.trailing_zeros() as u8;
+                    let to = cap_r.fast_ctz() as u8;
                     cap_r &= cap_r - 1;
                     out[count] = encode_move(to - 9, to, FLAG_CAPTURE);
                     count += 1;
@@ -501,7 +590,7 @@ impl BoardState {
                 let ep = self.ep_square as usize;
                 let mut att = TABLES.pawn[BLACK][ep] & non_promo;
                 while att != 0 {
-                    let from = att.trailing_zeros() as u8;
+                    let from = att.fast_ctz() as u8;
                     att &= att - 1;
                     out[count] = encode_move(from, ep as u8, FLAG_EP_CAPTURE);
                     count += 1;
@@ -513,21 +602,21 @@ impl BoardState {
             if promo_pawns != 0 {
                 let mut push = (promo_pawns >> 8) & empty;
                 while push != 0 {
-                    let to = push.trailing_zeros() as u8;
+                    let to = push.fast_ctz() as u8;
                     push &= push - 1;
                     out[count] = encode_move(to + 8, to, FLAG_PROMO_Q);
                     count += 1;
                 }
                 let mut cap_l = ((promo_pawns & !0x0101_0101_0101_0101) >> 9) & self.colors[WHITE];
                 while cap_l != 0 {
-                    let to = cap_l.trailing_zeros() as u8;
+                    let to = cap_l.fast_ctz() as u8;
                     cap_l &= cap_l - 1;
                     out[count] = encode_move(to + 9, to, FLAG_CAP_PROMO_Q);
                     count += 1;
                 }
                 let mut cap_r = ((promo_pawns & !0x8080_8080_8080_8080) >> 7) & self.colors[WHITE];
                 while cap_r != 0 {
-                    let to = cap_r.trailing_zeros() as u8;
+                    let to = cap_r.fast_ctz() as u8;
                     cap_r &= cap_r - 1;
                     out[count] = encode_move(to + 7, to, FLAG_CAP_PROMO_Q);
                     count += 1;
@@ -536,14 +625,14 @@ impl BoardState {
             if target_bb != 0 {
                 let mut cap_l = ((non_promo & !0x0101_0101_0101_0101) >> 9) & target_bb;
                 while cap_l != 0 {
-                    let to = cap_l.trailing_zeros() as u8;
+                    let to = cap_l.fast_ctz() as u8;
                     cap_l &= cap_l - 1;
                     out[count] = encode_move(to + 9, to, FLAG_CAPTURE);
                     count += 1;
                 }
                 let mut cap_r = ((non_promo & !0x8080_8080_8080_8080) >> 7) & target_bb;
                 while cap_r != 0 {
-                    let to = cap_r.trailing_zeros() as u8;
+                    let to = cap_r.fast_ctz() as u8;
                     cap_r &= cap_r - 1;
                     out[count] = encode_move(to + 7, to, FLAG_CAPTURE);
                     count += 1;
@@ -553,7 +642,7 @@ impl BoardState {
                 let ep = self.ep_square as usize;
                 let mut att = TABLES.pawn[WHITE][ep] & non_promo;
                 while att != 0 {
-                    let from = att.trailing_zeros() as u8;
+                    let from = att.fast_ctz() as u8;
                     att &= att - 1;
                     out[count] = encode_move(from, ep as u8, FLAG_EP_CAPTURE);
                     count += 1;
@@ -567,11 +656,11 @@ impl BoardState {
 
         let mut knights = self.pieces[KNIGHT] & us_bb;
         while knights != 0 {
-            let from = knights.trailing_zeros() as usize;
+            let from = knights.fast_ctz();
             knights &= knights - 1;
             let mut caps = TABLES.knight[from] & target_bb;
             while caps != 0 {
-                let to = caps.trailing_zeros() as u8;
+                let to = caps.fast_ctz() as u8;
                 caps &= caps - 1;
                 out[count] = encode_move(from as u8, to, FLAG_CAPTURE);
                 count += 1;
@@ -580,11 +669,11 @@ impl BoardState {
 
         let mut bishops = self.pieces[BISHOP] & us_bb;
         while bishops != 0 {
-            let from = bishops.trailing_zeros() as usize;
+            let from = bishops.fast_ctz();
             bishops &= bishops - 1;
             let mut caps = bishop_attacks(from, occ) & target_bb;
             while caps != 0 {
-                let to = caps.trailing_zeros() as u8;
+                let to = caps.fast_ctz() as u8;
                 caps &= caps - 1;
                 out[count] = encode_move(from as u8, to, FLAG_CAPTURE);
                 count += 1;
@@ -593,11 +682,11 @@ impl BoardState {
 
         let mut rooks = self.pieces[ROOK] & us_bb;
         while rooks != 0 {
-            let from = rooks.trailing_zeros() as usize;
+            let from = rooks.fast_ctz();
             rooks &= rooks - 1;
             let mut caps = rook_attacks(from, occ) & target_bb;
             while caps != 0 {
-                let to = caps.trailing_zeros() as u8;
+                let to = caps.fast_ctz() as u8;
                 caps &= caps - 1;
                 out[count] = encode_move(from as u8, to, FLAG_CAPTURE);
                 count += 1;
@@ -606,11 +695,11 @@ impl BoardState {
 
         let mut queens = self.pieces[QUEEN] & us_bb;
         while queens != 0 {
-            let from = queens.trailing_zeros() as usize;
+            let from = queens.fast_ctz();
             queens &= queens - 1;
             let mut caps = (bishop_attacks(from, occ) | rook_attacks(from, occ)) & target_bb;
             while caps != 0 {
-                let to = caps.trailing_zeros() as u8;
+                let to = caps.fast_ctz() as u8;
                 caps &= caps - 1;
                 out[count] = encode_move(from as u8, to, FLAG_CAPTURE);
                 count += 1;
@@ -620,7 +709,7 @@ impl BoardState {
         let k_from = self.king_sq[us] as usize;
         let mut k_caps = TABLES.king[k_from] & target_bb;
         while k_caps != 0 {
-            let to = k_caps.trailing_zeros() as u8;
+            let to = k_caps.fast_ctz() as u8;
             k_caps &= k_caps - 1;
             out[count] = encode_move(k_from as u8, to, FLAG_CAPTURE);
             count += 1;
@@ -653,9 +742,239 @@ impl BoardState {
         false
     }
 
+    /// Check if `by_color` still defends `sq` after removing `exclude_sq` (fast SEE backup check in quiescence).
+    #[inline]
+    pub fn is_defended_excluding(&self, sq: usize, by_color: usize, exclude_sq: usize) -> bool {
+        let ex_mask = !(1u64 << exclude_sq);
+        let ally = self.colors[by_color] & ex_mask;
+        if (TABLES.knight[sq] & self.pieces[KNIGHT] & ally) != 0 {
+            return true;
+        }
+        if (TABLES.pawn[by_color ^ 1][sq] & self.pieces[PAWN] & ally) != 0 {
+            return true;
+        }
+        if (TABLES.king[sq] & self.pieces[KING] & ally) != 0 {
+            return true;
+        }
+        let occ = self.occ() & ex_mask;
+        let bq = (self.pieces[BISHOP] | self.pieces[QUEEN]) & ally;
+        if bq != 0 && (bishop_attacks(sq, occ) & bq) != 0 {
+            return true;
+        }
+        let rq = (self.pieces[ROOK] | self.pieces[QUEEN]) & ally;
+        if rq != 0 && (rook_attacks(sq, occ) & rq) != 0 {
+            return true;
+        }
+        false
+    }
+
     #[inline(always)]
     pub fn in_check(&self, color: usize) -> bool {
         self.is_square_attacked(self.king_sq[color] as usize, color ^ 1)
+    }
+
+    /// Exact bitboard Static Exchange Evaluation (`SEE >= threshold`) with X-ray slider discovery.
+    /// Calibrated to Akimbo SCReLU-768 piece values (`[100, 450, 450, 650, 1250, 20000]`).
+    /// Exits in ~12 CUs on winning/equal captures (`PxN`, `NxN`, `BxR`, etc.) and prunes losing captures!
+    pub fn see_ge(&self, mv: Move, threshold: i32) -> bool {
+        const SEE_VAL: [i32; 7] = [100, 450, 450, 650, 1_250, 20_000, 0];
+        let flags = move_flags(mv);
+        if flags == FLAG_KING_CASTLE || flags == FLAG_QUEEN_CASTLE {
+            return threshold <= 0;
+        }
+        let from = move_from(mv);
+        let to = move_to(mv);
+        let next_victim = if move_is_promo(mv) {
+            move_promo_piece(mv)
+        } else {
+            self.mailbox[from] as usize
+        };
+        let mut balance = if flags == FLAG_EP_CAPTURE {
+            SEE_VAL[PAWN]
+        } else {
+            let v = self.mailbox[to] as usize;
+            if v < 6 { SEE_VAL[v] } else { 0 }
+        };
+        if move_is_promo(mv) {
+            balance += SEE_VAL[next_victim] - SEE_VAL[PAWN];
+        }
+        balance -= threshold;
+        if balance < 0 {
+            return false;
+        }
+        balance -= SEE_VAL[next_victim];
+        if balance >= 0 {
+            return true;
+        }
+
+        let us0 = self.side_to_move as usize;
+        let mut occ = (self.occ() ^ (1u64 << from)) & !(1u64 << to);
+        if flags == FLAG_EP_CAPTURE {
+            let cap_sq = if us0 == WHITE { to - 8 } else { to + 8 };
+            occ ^= 1u64 << cap_sq;
+        }
+
+        let bishops = self.pieces[BISHOP] | self.pieces[QUEEN];
+        let rooks = self.pieces[ROOK] | self.pieces[QUEEN];
+        let mut attackers = ((TABLES.pawn[BLACK][to] & self.pieces[PAWN] & self.colors[WHITE])
+            | (TABLES.pawn[WHITE][to] & self.pieces[PAWN] & self.colors[BLACK])
+            | (TABLES.knight[to] & self.pieces[KNIGHT])
+            | (TABLES.king[to] & self.pieces[KING])
+            | (bishop_attacks(to, occ) & bishops)
+            | (rook_attacks(to, occ) & rooks))
+            & occ;
+
+        let mut stm = us0 ^ 1;
+        loop {
+            let my_att = attackers & self.colors[stm];
+            if my_att == 0 {
+                break;
+            }
+            let mut att_piece = KING;
+            let mut att_bb = 0u64;
+            for p in [PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING] {
+                let sub = my_att & self.pieces[p];
+                if sub != 0 {
+                    att_piece = p;
+                    att_bb = sub & sub.wrapping_neg();
+                    break;
+                }
+            }
+            if att_piece == KING && (attackers & self.colors[stm ^ 1]) != 0 {
+                break;
+            }
+
+            stm ^= 1;
+            balance = -balance - 1 - SEE_VAL[att_piece];
+            if balance >= 0 {
+                return stm != us0;
+            }
+
+            occ ^= att_bb;
+            if att_piece == PAWN || att_piece == BISHOP || att_piece == QUEEN {
+                attackers |= bishop_attacks(to, occ) & bishops;
+            }
+            if att_piece == ROOK || att_piece == QUEEN {
+                attackers |= rook_attacks(to, occ) & rooks;
+            }
+            attackers &= occ;
+        }
+
+        stm != us0
+    }
+
+    /// Bitboard of all squares currently attacked by the opponent (`side_to_move ^ 1`),
+    /// used for Threat-Indexed History & threat-escape move ordering (~25 CUs).
+    #[inline]
+    pub fn opponent_threats(&self) -> u64 {
+        let opp = (self.side_to_move as usize) ^ 1;
+        let opps = self.colors[opp];
+        let occ = self.colors[WHITE] | self.colors[BLACK];
+
+        let pawns = opps & self.pieces[PAWN];
+        let mut thr = if opp == WHITE {
+            ((pawns & !0x0101_0101_0101_0101) << 7) | ((pawns & !0x8080_8080_8080_8080) << 9)
+        } else {
+            ((pawns & !0x8080_8080_8080_8080) >> 7) | ((pawns & !0x0101_0101_0101_0101) >> 9)
+        };
+
+        let mut kn = opps & self.pieces[KNIGHT];
+        while kn != 0 {
+            let sq = kn.fast_ctz();
+            kn &= kn - 1;
+            thr |= TABLES.knight[sq];
+        }
+
+        thr |= TABLES.king[self.king_sq[opp] as usize];
+
+        let mut bq = opps & (self.pieces[BISHOP] | self.pieces[QUEEN]);
+        while bq != 0 {
+            let sq = bq.fast_ctz();
+            bq &= bq - 1;
+            thr |= bishop_attacks(sq, occ);
+        }
+
+        let mut rq = opps & (self.pieces[ROOK] | self.pieces[QUEEN]);
+        while rq != 0 {
+            let sq = rq.fast_ctz();
+            rq &= rq - 1;
+            thr |= rook_attacks(sq, occ);
+        }
+
+        thr
+    }
+
+    /// Fast bitboard check whether `us`'s pawn on `sq` has no opposing pawns ahead on adjacent/same files.
+    #[inline(always)]
+    pub fn is_passed_pawn(&self, sq: usize, us: usize) -> bool {
+        const FILE_A: u64 = 0x0101_0101_0101_0101;
+        let f = sq & 7;
+        let r = sq >> 3;
+        let adj_files = (FILE_A << f)
+            | if f > 0 { FILE_A << (f - 1) } else { 0 }
+            | if f < 7 { FILE_A << (f + 1) } else { 0 };
+        let ahead_ranks = if us == WHITE {
+            if r >= 7 { 0 } else { !0u64 << ((r + 1) * 8) }
+        } else if r == 0 {
+            0
+        } else {
+            (1u64 << (r * 8)) - 1
+        };
+        (adj_files & ahead_ranks & self.pieces[PAWN] & self.colors[us ^ 1]) == 0
+    }
+
+    /// Compute bitmask of `us`'s pieces that are绝对/ray-pinned to `us`'s king.
+    /// When `!in_check`, any non-King, non-EP move from an unpinned square is guaranteed 100% legal!
+    #[inline]
+    pub fn pinned_mask(&self, us: usize) -> u64 {
+        let ksq = self.king_sq[us] as usize;
+        let them = us ^ 1;
+        let us_bb = self.colors[us];
+        let them_bb = self.colors[them];
+        let occ = us_bb | them_bb;
+        let mut pinned = 0u64;
+
+        let rq = (self.pieces[ROOK] | self.pieces[QUEEN]) & them_bb;
+        if rq != 0 {
+            for d in [DIR_N, DIR_E] {
+                if (TABLES.rays[d][ksq] & rq) != 0 {
+                    let own_hit = pos_ray(d, ksq, occ) & us_bb;
+                    if own_hit != 0 && (pos_ray(d, ksq, occ ^ own_hit) & rq) != 0 {
+                        pinned |= own_hit;
+                    }
+                }
+            }
+            for d in [DIR_S, DIR_W] {
+                if (TABLES.rays[d][ksq] & rq) != 0 {
+                    let own_hit = neg_ray(d, ksq, occ) & us_bb;
+                    if own_hit != 0 && (neg_ray(d, ksq, occ ^ own_hit) & rq) != 0 {
+                        pinned |= own_hit;
+                    }
+                }
+            }
+        }
+
+        let bq = (self.pieces[BISHOP] | self.pieces[QUEEN]) & them_bb;
+        if bq != 0 {
+            for d in [DIR_NE, DIR_NW] {
+                if (TABLES.rays[d][ksq] & bq) != 0 {
+                    let own_hit = pos_ray(d, ksq, occ) & us_bb;
+                    if own_hit != 0 && (pos_ray(d, ksq, occ ^ own_hit) & bq) != 0 {
+                        pinned |= own_hit;
+                    }
+                }
+            }
+            for d in [DIR_SW, DIR_SE] {
+                if (TABLES.rays[d][ksq] & bq) != 0 {
+                    let own_hit = neg_ray(d, ksq, occ) & us_bb;
+                    if own_hit != 0 && (neg_ray(d, ksq, occ ^ own_hit) & bq) != 0 {
+                        pinned |= own_hit;
+                    }
+                }
+            }
+        }
+
+        pinned
     }
 
     #[inline(always)]
@@ -669,7 +988,7 @@ impl BoardState {
             return false;
         }
         let minors = self.pieces[KNIGHT] | self.pieces[BISHOP];
-        minors.count_ones() <= 1
+        (minors & minors.wrapping_sub(1)) == 0
     }
 
     /// Generate pseudo-legal moves into `out` (either all moves, or noisy moves only for quiescence).
@@ -692,7 +1011,7 @@ impl BoardState {
             if promo_pawns != 0 {
                 let mut push = (promo_pawns << 8) & empty;
                 while push != 0 {
-                    let to = push.trailing_zeros() as u8;
+                    let to = push.fast_ctz() as u8;
                     push &= push - 1;
                     let from = to - 8;
                     out[count] = encode_move(from, to, FLAG_PROMO_Q);
@@ -706,7 +1025,7 @@ impl BoardState {
                 }
                 let mut cap_l = ((promo_pawns & !0x0101_0101_0101_0101) << 7) & them_bb;
                 while cap_l != 0 {
-                    let to = cap_l.trailing_zeros() as u8;
+                    let to = cap_l.fast_ctz() as u8;
                     cap_l &= cap_l - 1;
                     let from = to - 7;
                     out[count] = encode_move(from, to, FLAG_CAP_PROMO_Q);
@@ -717,7 +1036,7 @@ impl BoardState {
                 }
                 let mut cap_r = ((promo_pawns & !0x8080_8080_8080_8080) << 9) & them_bb;
                 while cap_r != 0 {
-                    let to = cap_r.trailing_zeros() as u8;
+                    let to = cap_r.fast_ctz() as u8;
                     cap_r &= cap_r - 1;
                     let from = to - 9;
                     out[count] = encode_move(from, to, FLAG_CAP_PROMO_Q);
@@ -731,14 +1050,14 @@ impl BoardState {
             // Captures
             let mut cap_l = ((non_promo & !0x0101_0101_0101_0101) << 7) & them_bb;
             while cap_l != 0 {
-                let to = cap_l.trailing_zeros() as u8;
+                let to = cap_l.fast_ctz() as u8;
                 cap_l &= cap_l - 1;
                 out[count] = encode_move(to - 7, to, FLAG_CAPTURE);
                 count += 1;
             }
             let mut cap_r = ((non_promo & !0x8080_8080_8080_8080) << 9) & them_bb;
             while cap_r != 0 {
-                let to = cap_r.trailing_zeros() as u8;
+                let to = cap_r.fast_ctz() as u8;
                 cap_r &= cap_r - 1;
                 out[count] = encode_move(to - 9, to, FLAG_CAPTURE);
                 count += 1;
@@ -750,7 +1069,7 @@ impl BoardState {
                 let attackers = TABLES.pawn[BLACK][ep] & non_promo;
                 let mut att = attackers;
                 while att != 0 {
-                    let from = att.trailing_zeros() as u8;
+                    let from = att.fast_ctz() as u8;
                     att &= att - 1;
                     out[count] = encode_move(from, ep as u8, FLAG_EP_CAPTURE);
                     count += 1;
@@ -763,13 +1082,13 @@ impl BoardState {
                 let mut dbl = ((single & 0x0000_0000_00FF_0000) << 8) & empty;
                 let mut s = single;
                 while s != 0 {
-                    let to = s.trailing_zeros() as u8;
+                    let to = s.fast_ctz() as u8;
                     s &= s - 1;
                     out[count] = encode_move(to - 8, to, FLAG_QUIET);
                     count += 1;
                 }
                 while dbl != 0 {
-                    let to = dbl.trailing_zeros() as u8;
+                    let to = dbl.fast_ctz() as u8;
                     dbl &= dbl - 1;
                     out[count] = encode_move(to - 16, to, FLAG_DOUBLE_PAWN);
                     count += 1;
@@ -783,7 +1102,7 @@ impl BoardState {
             if promo_pawns != 0 {
                 let mut push = (promo_pawns >> 8) & empty;
                 while push != 0 {
-                    let to = push.trailing_zeros() as u8;
+                    let to = push.fast_ctz() as u8;
                     push &= push - 1;
                     let from = to + 8;
                     out[count] = encode_move(from, to, FLAG_PROMO_Q);
@@ -797,7 +1116,7 @@ impl BoardState {
                 }
                 let mut cap_l = ((promo_pawns & !0x0101_0101_0101_0101) >> 9) & them_bb;
                 while cap_l != 0 {
-                    let to = cap_l.trailing_zeros() as u8;
+                    let to = cap_l.fast_ctz() as u8;
                     cap_l &= cap_l - 1;
                     let from = to + 9;
                     out[count] = encode_move(from, to, FLAG_CAP_PROMO_Q);
@@ -808,7 +1127,7 @@ impl BoardState {
                 }
                 let mut cap_r = ((promo_pawns & !0x8080_8080_8080_8080) >> 7) & them_bb;
                 while cap_r != 0 {
-                    let to = cap_r.trailing_zeros() as u8;
+                    let to = cap_r.fast_ctz() as u8;
                     cap_r &= cap_r - 1;
                     let from = to + 7;
                     out[count] = encode_move(from, to, FLAG_CAP_PROMO_Q);
@@ -821,14 +1140,14 @@ impl BoardState {
 
             let mut cap_l = ((non_promo & !0x0101_0101_0101_0101) >> 9) & them_bb;
             while cap_l != 0 {
-                let to = cap_l.trailing_zeros() as u8;
+                let to = cap_l.fast_ctz() as u8;
                 cap_l &= cap_l - 1;
                 out[count] = encode_move(to + 9, to, FLAG_CAPTURE);
                 count += 1;
             }
             let mut cap_r = ((non_promo & !0x8080_8080_8080_8080) >> 7) & them_bb;
             while cap_r != 0 {
-                let to = cap_r.trailing_zeros() as u8;
+                let to = cap_r.fast_ctz() as u8;
                 cap_r &= cap_r - 1;
                 out[count] = encode_move(to + 7, to, FLAG_CAPTURE);
                 count += 1;
@@ -839,7 +1158,7 @@ impl BoardState {
                 let attackers = TABLES.pawn[WHITE][ep] & non_promo;
                 let mut att = attackers;
                 while att != 0 {
-                    let from = att.trailing_zeros() as u8;
+                    let from = att.fast_ctz() as u8;
                     att &= att - 1;
                     out[count] = encode_move(from, ep as u8, FLAG_EP_CAPTURE);
                     count += 1;
@@ -851,13 +1170,13 @@ impl BoardState {
                 let mut dbl = ((single & 0x0000_FF00_0000_0000) >> 8) & empty;
                 let mut s = single;
                 while s != 0 {
-                    let to = s.trailing_zeros() as u8;
+                    let to = s.fast_ctz() as u8;
                     s &= s - 1;
                     out[count] = encode_move(to + 8, to, FLAG_QUIET);
                     count += 1;
                 }
                 while dbl != 0 {
-                    let to = dbl.trailing_zeros() as u8;
+                    let to = dbl.fast_ctz() as u8;
                     dbl &= dbl - 1;
                     out[count] = encode_move(to + 16, to, FLAG_DOUBLE_PAWN);
                     count += 1;
@@ -868,12 +1187,12 @@ impl BoardState {
         // 2. Knights
         let mut knights = self.pieces[KNIGHT] & us_bb;
         while knights != 0 {
-            let from = knights.trailing_zeros() as usize;
+            let from = knights.fast_ctz();
             knights &= knights - 1;
             let att = TABLES.knight[from];
             let mut caps = att & them_bb;
             while caps != 0 {
-                let to = caps.trailing_zeros() as u8;
+                let to = caps.fast_ctz() as u8;
                 caps &= caps - 1;
                 out[count] = encode_move(from as u8, to, FLAG_CAPTURE);
                 count += 1;
@@ -881,7 +1200,7 @@ impl BoardState {
             if !captures_only {
                 let mut quiets = att & empty;
                 while quiets != 0 {
-                    let to = quiets.trailing_zeros() as u8;
+                    let to = quiets.fast_ctz() as u8;
                     quiets &= quiets - 1;
                     out[count] = encode_move(from as u8, to, FLAG_QUIET);
                     count += 1;
@@ -892,12 +1211,12 @@ impl BoardState {
         // 3. Bishops + Queens (diagonal) & Rooks + Queens (orthogonal)
         let mut bishops = self.pieces[BISHOP] & us_bb;
         while bishops != 0 {
-            let from = bishops.trailing_zeros() as usize;
+            let from = bishops.fast_ctz();
             bishops &= bishops - 1;
             let att = bishop_attacks(from, occ);
             let mut caps = att & them_bb;
             while caps != 0 {
-                let to = caps.trailing_zeros() as u8;
+                let to = caps.fast_ctz() as u8;
                 caps &= caps - 1;
                 out[count] = encode_move(from as u8, to, FLAG_CAPTURE);
                 count += 1;
@@ -905,7 +1224,7 @@ impl BoardState {
             if !captures_only {
                 let mut quiets = att & empty;
                 while quiets != 0 {
-                    let to = quiets.trailing_zeros() as u8;
+                    let to = quiets.fast_ctz() as u8;
                     quiets &= quiets - 1;
                     out[count] = encode_move(from as u8, to, FLAG_QUIET);
                     count += 1;
@@ -915,12 +1234,12 @@ impl BoardState {
 
         let mut rooks = self.pieces[ROOK] & us_bb;
         while rooks != 0 {
-            let from = rooks.trailing_zeros() as usize;
+            let from = rooks.fast_ctz();
             rooks &= rooks - 1;
             let att = rook_attacks(from, occ);
             let mut caps = att & them_bb;
             while caps != 0 {
-                let to = caps.trailing_zeros() as u8;
+                let to = caps.fast_ctz() as u8;
                 caps &= caps - 1;
                 out[count] = encode_move(from as u8, to, FLAG_CAPTURE);
                 count += 1;
@@ -928,7 +1247,7 @@ impl BoardState {
             if !captures_only {
                 let mut quiets = att & empty;
                 while quiets != 0 {
-                    let to = quiets.trailing_zeros() as u8;
+                    let to = quiets.fast_ctz() as u8;
                     quiets &= quiets - 1;
                     out[count] = encode_move(from as u8, to, FLAG_QUIET);
                     count += 1;
@@ -938,12 +1257,12 @@ impl BoardState {
 
         let mut queens = self.pieces[QUEEN] & us_bb;
         while queens != 0 {
-            let from = queens.trailing_zeros() as usize;
+            let from = queens.fast_ctz();
             queens &= queens - 1;
             let att = bishop_attacks(from, occ) | rook_attacks(from, occ);
             let mut caps = att & them_bb;
             while caps != 0 {
-                let to = caps.trailing_zeros() as u8;
+                let to = caps.fast_ctz() as u8;
                 caps &= caps - 1;
                 out[count] = encode_move(from as u8, to, FLAG_CAPTURE);
                 count += 1;
@@ -951,7 +1270,7 @@ impl BoardState {
             if !captures_only {
                 let mut quiets = att & empty;
                 while quiets != 0 {
-                    let to = quiets.trailing_zeros() as u8;
+                    let to = quiets.fast_ctz() as u8;
                     quiets &= quiets - 1;
                     out[count] = encode_move(from as u8, to, FLAG_QUIET);
                     count += 1;
@@ -964,7 +1283,7 @@ impl BoardState {
         let k_att = TABLES.king[k_from];
         let mut k_caps = k_att & them_bb;
         while k_caps != 0 {
-            let to = k_caps.trailing_zeros() as u8;
+            let to = k_caps.fast_ctz() as u8;
             k_caps &= k_caps - 1;
             out[count] = encode_move(k_from as u8, to, FLAG_CAPTURE);
             count += 1;
@@ -972,7 +1291,7 @@ impl BoardState {
         if !captures_only {
             let mut k_quiets = k_att & empty;
             while k_quiets != 0 {
-                let to = k_quiets.trailing_zeros() as u8;
+                let to = k_quiets.fast_ctz() as u8;
                 k_quiets &= k_quiets - 1;
                 out[count] = encode_move(k_from as u8, to, FLAG_QUIET);
                 count += 1;
@@ -1135,6 +1454,254 @@ impl BoardState {
             next.fullmove = next.fullmove.saturating_add(1);
         }
 
+        Some((next, delta))
+    }
+
+    /// Pin-mask accelerated single-copy `Copy-Make` writing directly into `dst` (eliminates 2 redundant 144-byte copies per move!).
+    #[inline]
+    pub fn try_make_move_into(
+        &self,
+        dst: &mut Self,
+        mv: Move,
+        in_check: bool,
+        pinned: u64,
+    ) -> Option<MoveDelta> {
+        let us = self.side_to_move as usize;
+        let them = us ^ 1;
+        let from = move_from(mv);
+        let to = move_to(mv);
+        let flags = move_flags(mv);
+        let piece = self.mailbox[from] as usize;
+        let from_bit = 1u64 << from;
+        let to_bit = 1u64 << to;
+
+        let need_legality_check =
+            in_check || piece == KING || flags == FLAG_EP_CAPTURE || (pinned & from_bit) != 0;
+
+        *dst = *self;
+
+        if dst.ep_square < 64 {
+            dst.zobrist ^= ZOBRIST.ep_file[(dst.ep_square & 7) as usize];
+            dst.ep_square = NO_SQ;
+        }
+        dst.zobrist ^= ZOBRIST.castling[(dst.castling & 0x0F) as usize];
+
+        dst.pieces[piece] ^= from_bit;
+        dst.colors[us] ^= from_bit;
+        dst.mailbox[from] = NO_PIECE;
+        dst.zobrist ^= ZOBRIST.piece_sq[us][piece][from];
+
+        dst.halfmove = if piece == PAWN {
+            0
+        } else {
+            dst.halfmove.saturating_add(1)
+        };
+
+        let mut cap_piece = NO_PIECE;
+        let mut cap_sq = to as u8;
+
+        if flags == FLAG_EP_CAPTURE {
+            let ep_cap_sq = if us == WHITE { to - 8 } else { to + 8 };
+            let cap_bit = 1u64 << ep_cap_sq;
+            dst.pieces[PAWN] ^= cap_bit;
+            dst.colors[them] ^= cap_bit;
+            dst.mailbox[ep_cap_sq] = NO_PIECE;
+            dst.zobrist ^= ZOBRIST.piece_sq[them][PAWN][ep_cap_sq];
+            cap_piece = PAWN as u8;
+            cap_sq = ep_cap_sq as u8;
+        } else if (flags & 4) != 0 {
+            let cp = dst.mailbox[to] as usize;
+            dst.pieces[cp] ^= to_bit;
+            dst.colors[them] ^= to_bit;
+            dst.zobrist ^= ZOBRIST.piece_sq[them][cp][to];
+            dst.halfmove = 0;
+            cap_piece = cp as u8;
+        }
+
+        let placed_piece = if (flags & 8) != 0 {
+            move_promo_piece(mv)
+        } else {
+            piece
+        };
+        dst.pieces[placed_piece] |= to_bit;
+        dst.colors[us] |= to_bit;
+        dst.mailbox[to] = placed_piece as u8;
+        dst.zobrist ^= ZOBRIST.piece_sq[us][placed_piece][to];
+
+        let mut castle_rook = 0u8;
+        if piece == KING {
+            dst.king_sq[us] = to as u8;
+            if flags == FLAG_KING_CASTLE {
+                let (r_from, r_to) = if us == WHITE { (7, 5) } else { (63, 61) };
+                let r_mask = (1u64 << r_from) | (1u64 << r_to);
+                dst.pieces[ROOK] ^= r_mask;
+                dst.colors[us] ^= r_mask;
+                dst.mailbox[r_from] = NO_PIECE;
+                dst.mailbox[r_to] = ROOK as u8;
+                dst.zobrist ^=
+                    ZOBRIST.piece_sq[us][ROOK][r_from] ^ ZOBRIST.piece_sq[us][ROOK][r_to];
+                castle_rook = 1;
+            } else if flags == FLAG_QUEEN_CASTLE {
+                let (r_from, r_to) = if us == WHITE { (0, 3) } else { (56, 59) };
+                let r_mask = (1u64 << r_from) | (1u64 << r_to);
+                dst.pieces[ROOK] ^= r_mask;
+                dst.colors[us] ^= r_mask;
+                dst.mailbox[r_from] = NO_PIECE;
+                dst.mailbox[r_to] = ROOK as u8;
+                dst.zobrist ^=
+                    ZOBRIST.piece_sq[us][ROOK][r_from] ^ ZOBRIST.piece_sq[us][ROOK][r_to];
+                castle_rook = 2;
+            }
+        }
+
+        if need_legality_check && dst.is_square_attacked(dst.king_sq[us] as usize, them) {
+            return None;
+        }
+
+        dst.castling &= TABLES.castling_mask[from] & TABLES.castling_mask[to];
+        dst.zobrist ^= ZOBRIST.castling[(dst.castling & 0x0F) as usize];
+
+        if flags == FLAG_DOUBLE_PAWN {
+            let ep = if us == WHITE { from + 8 } else { from - 8 };
+            dst.ep_square = ep as u8;
+            dst.zobrist ^= ZOBRIST.ep_file[ep & 7];
+        }
+
+        dst.side_to_move = them as u8;
+        dst.zobrist ^= ZOBRIST.side;
+        if us == BLACK {
+            dst.fullmove = dst.fullmove.saturating_add(1);
+        }
+
+        Some(MoveDelta {
+            us: us as u8,
+            piece: piece as u8,
+            placed: placed_piece as u8,
+            from: from as u8,
+            to: to as u8,
+            cap_piece,
+            cap_sq,
+            castle_rook,
+        })
+    }
+
+    /// Fast pseudo-legality validator (`~25 CUs`) so `negamax` can test `tt_move` BEFORE generating all 38 moves!
+    #[inline]
+    pub fn is_pseudo_legal(&self, mv: Move) -> bool {
+        if mv == 0 {
+            return false;
+        }
+        let us = self.side_to_move as usize;
+        let them = us ^ 1;
+        let from = move_from(mv);
+        let to = move_to(mv);
+        if from == to {
+            return false;
+        }
+        let us_bb = self.colors[us];
+        let them_bb = self.colors[them];
+        let from_bit = 1u64 << from;
+        let to_bit = 1u64 << to;
+
+        if (us_bb & from_bit) == 0 || (us_bb & to_bit) != 0 {
+            return false;
+        }
+
+        let piece = self.mailbox[from] as usize;
+        let flags = move_flags(mv);
+        let is_cap = (flags & 4) != 0;
+        let is_promo = (flags & 8) != 0;
+
+        if flags == FLAG_EP_CAPTURE {
+            if piece != PAWN || self.ep_square as usize != to || (them_bb & to_bit) != 0 {
+                return false;
+            }
+            return (TABLES.pawn[us][from] & to_bit) != 0;
+        }
+
+        if is_cap != ((them_bb & to_bit) != 0) {
+            return false;
+        }
+
+        if is_promo && piece != PAWN {
+            return false;
+        }
+
+        let occ = us_bb | them_bb;
+        match piece {
+            PAWN => {
+                let promo_rank = if us == WHITE { 7 } else { 0 };
+                if ((to >> 3) == promo_rank) != is_promo {
+                    return false;
+                }
+                if flags == FLAG_KING_CASTLE || flags == FLAG_QUEEN_CASTLE {
+                    return false;
+                }
+                if is_cap {
+                    (TABLES.pawn[us][from] & to_bit) != 0
+                } else if flags == FLAG_DOUBLE_PAWN {
+                    if us == WHITE {
+                        (from >> 3) == 1 && to == from + 16 && (occ & ((1u64 << (from + 8)) | to_bit)) == 0
+                    } else {
+                        (from >> 3) == 6 && to + 16 == from && (occ & ((1u64 << (from - 8)) | to_bit)) == 0
+                    }
+                } else {
+                    flags == FLAG_QUIET
+                        && ((us == WHITE && to == from + 8) || (us == BLACK && to + 8 == from))
+                        && (occ & to_bit) == 0
+                }
+            }
+            KNIGHT => !is_promo && (flags == FLAG_QUIET || flags == FLAG_CAPTURE) && (TABLES.knight[from] & to_bit) != 0,
+            BISHOP => !is_promo && (flags == FLAG_QUIET || flags == FLAG_CAPTURE) && (bishop_attacks(from, occ) & to_bit) != 0,
+            ROOK => !is_promo && (flags == FLAG_QUIET || flags == FLAG_CAPTURE) && (rook_attacks(from, occ) & to_bit) != 0,
+            QUEEN => !is_promo && (flags == FLAG_QUIET || flags == FLAG_CAPTURE) && ((bishop_attacks(from, occ) | rook_attacks(from, occ)) & to_bit) != 0,
+            KING => {
+                if is_promo {
+                    return false;
+                }
+                if flags == FLAG_QUIET || flags == FLAG_CAPTURE {
+                    (TABLES.king[from] & to_bit) != 0
+                } else if flags == FLAG_KING_CASTLE {
+                    if us == WHITE {
+                        from == 4 && to == 6 && (self.castling & CASTLE_WK) != 0 && (occ & 0x60) == 0
+                            && !self.is_square_attacked(4, BLACK)
+                            && !self.is_square_attacked(5, BLACK)
+                            && !self.is_square_attacked(6, BLACK)
+                    } else {
+                        from == 60 && to == 62 && (self.castling & CASTLE_BK) != 0 && (occ & (0x60u64 << 56)) == 0
+                            && !self.is_square_attacked(60, WHITE)
+                            && !self.is_square_attacked(61, WHITE)
+                            && !self.is_square_attacked(62, WHITE)
+                    }
+                } else if flags == FLAG_QUEEN_CASTLE {
+                    if us == WHITE {
+                        from == 4 && to == 2 && (self.castling & CASTLE_WQ) != 0 && (occ & 0x0E) == 0
+                            && !self.is_square_attacked(4, BLACK)
+                            && !self.is_square_attacked(3, BLACK)
+                            && !self.is_square_attacked(2, BLACK)
+                    } else {
+                        from == 60 && to == 58 && (self.castling & CASTLE_BQ) != 0 && (occ & (0x0Eu64 << 56)) == 0
+                            && !self.is_square_attacked(60, WHITE)
+                            && !self.is_square_attacked(59, WHITE)
+                            && !self.is_square_attacked(58, WHITE)
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn try_make_move_fast(
+        &self,
+        mv: Move,
+        in_check: bool,
+        pinned: u64,
+    ) -> Option<(Self, MoveDelta)> {
+        let mut next = *self;
+        let delta = self.try_make_move_into(&mut next, mv, in_check, pinned)?;
         Some((next, delta))
     }
 

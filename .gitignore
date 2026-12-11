@@ -10,10 +10,13 @@ arena/target/
 # Node dependencies & Vercel local cache
 **/node_modules/
 **/.vercel/
+**/__pycache__/
 
 # Large intermediate training datasets & raw recordings
 weights/akimbo_teacher.bin
-weights/legal_positions.bin
+weights/akimbo_screlu_768_raw.bin
+weights/legal_positions*.bin
+weights/nnue_v2_payload.bin
 web/recordings_tmp/
 web/recordings_bvb_tmp/
 bot_vs_bot_full_match_raw.mp4

@@ -17,7 +17,7 @@
         <span class="brand-sub">100% On-Chain Zero-Copy sBPF Neural Inference</span>
       </div>
       <span class="pill devnet"><span class="dot"></span>DEVNET LIVE</span>
-      <span class="pill elo-badge" id="elo-pill">NNUE (768→128)×2→1 SCReLU</span>
+      <span class="pill elo-badge" id="elo-pill">v2 (768→768)×2 SCReLU + GM Book • 2216 Elo Verified</span>
     </div>
 
     <div class="top-actions">
@@ -74,8 +74,8 @@
 
       <div class="subcard">
         <div class="kv-row">
-          <span class="kv-label">Last Move CUs</span>
-          <span class="kv-val" id="kv-cus">0 / 1,400,000</span>
+          <span class="kv-label">Turn Compute (Multi-Tx)</span>
+          <span class="kv-val" id="kv-cus">0 CUs (0 Txs)</span>
         </div>
         <div class="cu-bar-wrap">
           <div class="cu-bar-fill" id="cu-bar-fill"></div>
@@ -91,7 +91,7 @@
             <div class="num" id="st-nodes">—</div>
           </div>
           <div class="stat-box">
-            <div class="lbl">CUs / Node</div>
+            <div class="lbl">Txs / Turn</div>
             <div class="num" id="st-cupn">—</div>
           </div>
           <div class="stat-box">
@@ -110,12 +110,16 @@
           <span class="kv-val" id="kv-program">Loading...</span>
         </div>
         <div class="kv-row">
-          <span class="kv-label">Weights PDA (193 KB)</span>
+          <span class="kv-label" id="kv-weights-label">Weights + GM Book PDA</span>
           <span class="kv-val" id="kv-weights">Loading...</span>
         </div>
         <div class="kv-row">
+          <span class="kv-label">Persistent On-Chain TT</span>
+          <span class="kv-val green">64 KB TT + 32 KB EvalCache</span>
+        </div>
+        <div class="kv-row">
           <span class="kv-label">SIMD Optimization</span>
-          <span class="kv-val green">64-bit SWAR (4×i16)</span>
+          <span class="kv-val green">Biased-Unmasked u16×4 SWAR</span>
         </div>
       </div>
     </section>
@@ -164,6 +168,31 @@
     <section class="panel">
       <div class="status-banner" id="status-banner">
         <span id="status-text">1. Connect Wallet to Begin</span>
+      </div>
+
+      <div class="effort-card">
+        <div class="card-title" style="margin-bottom: 6px">
+          <span>On-Chain Effort Level</span>
+          <span id="effort-desc" style="color: var(--sol-green); font-size: 11px">2216 Elo Master (Max • ~10k Nodes)</span>
+        </div>
+        <div class="effort-grid" id="effort-grid">
+          <button class="effort-btn" data-txs="1" title="1 Solana Tx/Move (~1.2M CUs • 1440 Stockfish UCI_Elo)">
+            <span class="eff-name">⚡ Low</span>
+            <span class="eff-sub">1 Tx • 1440</span>
+          </button>
+          <button class="effort-btn" data-txs="6" title="6 Chained Txs/Move (~7.2M CUs • 1771 Stockfish UCI_Elo)">
+            <span class="eff-name">⚔️ Med</span>
+            <span class="eff-sub">6 Tx • 1771</span>
+          </button>
+          <button class="effort-btn" data-txs="24" title="24 Chained Txs/Move (~28M CUs • 2012 Stockfish UCI_Elo)">
+            <span class="eff-name">🔥 High</span>
+            <span class="eff-sub">24 Tx • 2012</span>
+          </button>
+          <button class="effort-btn active" data-txs="116" title="Max Effort Zero-Copy Coroutine (~10,100 Nodes • 2216 Stockfish UCI_Elo)">
+            <span class="eff-name">👑 Max</span>
+            <span class="eff-sub">Max • 2216</span>
+          </button>
+        </div>
       </div>
 
       <div style="display: flex; flex-direction: column; gap: 8px" id="start-controls">
@@ -255,12 +284,12 @@
       </div>
       <div class="ix-box">
         <div class="ix-line">
-          <span style="color: var(--text-muted)">1. Create Game PDA (1,040 B)</span>
-          <span style="color: var(--sol-green); font-family: monospace">0.00301 SOL (Refundable)</span>
+          <span style="color: var(--text-muted)">1. Create 384KB Coroutine+TT PDA</span>
+          <span style="color: var(--sol-green); font-family: monospace">0.98960 SOL (Refundable)</span>
         </div>
         <div class="ix-line">
-          <span style="color: var(--text-muted)">2. Session Gas Float (~200 moves)</span>
-          <span style="color: var(--sol-cyan); font-family: monospace">0.00100 SOL (Swept Back)</span>
+          <span style="color: var(--text-muted)">2. Multi-Tx Session Gas Float</span>
+          <span style="color: var(--sol-cyan); font-family: monospace">0.01800 SOL (Swept Back)</span>
         </div>
         <div class="ix-line">
           <span style="color: var(--text-muted)">3. Delegate Move-Only Key</span>

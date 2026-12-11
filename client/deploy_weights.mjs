@@ -56,11 +56,15 @@ async function main() {
   const programKp = loadKeypair(path.join(ROOT, "program/target/deploy/onchain_chess-keypair.json"));
   const programId = programKp.publicKey;
 
-  const payload = fs.readFileSync(path.join(ROOT, "weights/nnue_768x128_payload.bin"));
-  const meta = JSON.parse(fs.readFileSync(path.join(ROOT, "weights/meta.json"), "utf8"));
+  const payloadFile = process.env.PAYLOAD_FILE || "weights/nnue_v2_weights.bin";
+  const metaFile = process.env.META_FILE || "weights/nnue_v2_meta.json";
+  const keyFile = process.env.WEIGHTS_KEY_FILE || "keys/weights_account_v2.json";
+
+  const payload = fs.readFileSync(path.join(ROOT, payloadFile));
+  const meta = JSON.parse(fs.readFileSync(path.join(ROOT, metaFile), "utf8"));
   const accountLen = WEIGHTS_HEADER_LEN + payload.length;
 
-  const weightsKeyPath = path.join(ROOT, "keys/weights_account.json");
+  const weightsKeyPath = path.join(ROOT, keyFile);
   let weightsKp;
   if (fs.existsSync(weightsKeyPath)) {
     weightsKp = loadKeypair(weightsKeyPath);
@@ -106,8 +110,8 @@ async function main() {
     return;
   }
 
-  // Diff against on-chain bytes so resuming skips already-written chunks!
-  const CHUNK_SIZE = 960;
+  // Diff against on-chain bytes so resuming skips already-written chunks (1020 B fits inside 1232 B Solana tx MTU)!
+  const CHUNK_SIZE = 1020;
   const t0 = Date.now();
   let totalTxsSent = 0;
 

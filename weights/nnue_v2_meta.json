@@ -1,0 +1,14 @@
+{
+  "architecture": "(768 -> 768)x2 -> 1 Biased-SWAR SCReLU i16 + 2048-slot GM Opening Book",
+  "source": "jw1912/akimbo (MIT License, commit 98ccad42f3)",
+  "magic": "NNUEV2S7",
+  "hidden": 768,
+  "qa": 181,
+  "qb": 64,
+  "scale": 400,
+  "acc_bias": 16383,
+  "w_bias": 1024,
+  "output_bias": 704,
+  "payload_bytes": 1217024,
+  "account_bytes": 1217072
+}

@@ -235,6 +235,57 @@ body {
   padding: 10px 14px;
 }
 
+/* Effort Level Selector */
+.effort-card {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 9px 10px;
+}
+
+.effort-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.effort-btn {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  padding: 6px 4px;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  transition: all 0.16s ease;
+}
+
+.effort-btn:hover {
+  border-color: rgba(20, 241, 149, 0.35);
+  color: var(--text-main);
+}
+
+.effort-btn.active {
+  background: linear-gradient(135deg, rgba(20, 241, 149, 0.18), rgba(153, 69, 255, 0.22));
+  border-color: var(--sol-green);
+  color: var(--text-main);
+  box-shadow: 0 0 14px rgba(20, 241, 149, 0.18);
+}
+
+.eff-name {
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+.eff-sub {
+  font-size: 9.5px;
+  font-family: monospace;
+  opacity: 0.88;
+}
+
 /* Main 3-Column Layout */
 .workspace {
   flex: 1;

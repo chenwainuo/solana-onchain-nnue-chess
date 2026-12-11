@@ -1,46 +1,46 @@
-# Solana NNUE Chess — 100% On-Chain sBPF Neural Inference (Sign-Once UX)
+# Solana NNUE Chess v2 — 2216 Elo 100% On-Chain sBPF Neural Inference (Effort Levels + Sign-Once UX)
 
 **Live App (Vercel):** [https://solana-onchain-nnue-chess.vercel.app](https://solana-onchain-nnue-chess.vercel.app)  
 **30s Full Bot-vs-Bot Checkmate:** [GIF](https://solana-onchain-nnue-chess.vercel.app/bot-vs-bot-30s.gif) · [MP4](https://solana-onchain-nnue-chess.vercel.app/bot-vs-bot-30s.mp4) | **20s Human-vs-Bot Demo:** [MP4](https://solana-onchain-nnue-chess.vercel.app/demo-20s.mp4)
 
 ![Solana NNUE Chess Full 68-Ply On-Chain Bot-vs-Bot Checkmate Match](bot_vs_bot_full_match_30s.gif)
 
-A 100% on-chain chess AI deployed on **Solana Devnet** (`AZDcPd9vMa1WUqTZP6coF9dZDUxizYQhyRNKPFnWMM9Q`), executing quantized neural network inference and alpha-beta search directly inside the Solana Virtual Machine (sBPF) within a single transaction.
+A **100% pure on-chain chess engine** deployed on **Solana Devnet** (`AZDcPd9vMa1WUqTZP6coF9dZDUxizYQhyRNKPFnWMM9Q`), executing `(768 → 768)×2 → 1` SCReLU neural network inference, a 1,544-position Grandmaster Opening Book, and a persistent Zero-Copy Coroutine Principal-Variation Search directly inside the Solana Virtual Machine (sBPF) — with **zero off-chain engines, provers, or move servers**.
 
-## Highlights
+## v2 Architecture Highlights
 
-- **Zero-Copy Pinocchio sBPF Engine (`program/`):** `#![no_std]` + `no_allocator!()` program (`104 KB` binary, ~256 CU entrypoint overhead) placing a `31.5 KB` `SearchWorkspace` (transposition table, ply accumulators, move buffers, killer/history tables) directly in sBPF's static heap at `0 CU` allocation cost.
-- **Zero-Copy `(768 → 128)×2 → 1` SCReLU NNUE (`192.8 KB`):** Stored in a single read-only Devnet account (`63qXRzN628eY74DD54gZDYwkkNyX3ETxyjhJ5ekbQJB9`), distilled across 140,000 legal chess game positions from `jw1912/akimbo`'s 3500-Elo Bullet NNUE.
-- **64-Bit SWAR (`4 × i16` per `u64` register) + 4-Lane ReLU Sparsity:** Custom 64-bit SIMD-Within-A-Register accumulator updates and 4-neuron sign-bit ReLU skipping cut per-node compute in half (~`5,700 CUs/node`), fitting **~215 evaluated NNUE + quiescence nodes** (`depth 2–3 + Q`) inside a single 1.4M CU transaction.
+- **Zero-Copy Pinocchio sBPF Coroutine Engine (`program/`):** `#![no_std]` + `no_allocator!()` program (`~256 CU` entrypoint overhead) persisting an explicit 28-ply non-recursive coroutine stack (`384,184`-byte `GameAccount`, `0.9896 SOL` 100%-refundable rent) containing a `64 KB` 2-way turn-aged Transposition Table (`8,192` slots, 36-bit Zobrist keys), `32 KB` 44-bit zero-collision `EvalCache`, `147 KB` 4D Continuation History + Threat-Indexed History, and `86 KB` lazy ply accumulators.
+- **Lossless Multi-Tx Resumption (Selectable Effort Levels):** Because the explicit coroutine state machine freezes at the exact leaf ply on each `1.4M CU` transaction boundary (`IX_SEARCH_STEP`), `N` chained `SessionKey` transactions explore **100% bit-for-bit the exact same tree** as a single uninterrupted search with **0 re-walk CUs**.
+- **Zero-Copy `(768 → 768)×2 → 1` Biased-Unmasked `u16×4` SWAR SCReLU NNUE + GM Book (`1,217,072` B):** Stored in a finalized read-only Devnet PDA (`E76wsdBckzbTXEYzV3sRYCWk4UxKm9oSRPc4FERNwL3G`, `3.134 SOL` rent) combining MIT-licensed `jw1912/akimbo` SCReLU-768 weights (`QA=181, QB=64, SCALE=400`, material-phase scaled) with a `2,048`-slot 64-bit Zobrist Opening Book (`1,544` full-strength Stockfish 14.1 MultiPV lines).
+- **1-Instruction Biased-Unmasked 64-Bit SWAR (`4 × u16` per `u64`):** Biasing `fb + 16383` (`0x3FFF`) and `fw + 1024` (`0x0400`) keeps all 4 lanes strictly inside `[8876, 19954]` (`0` cross-lane carries/borrows), reducing incremental accumulator updates to raw `wrapping_add`/`wrapping_sub` with 16-neuron bit-14 (`0x4000`) ReLU zero-skipping.
 - **Sign-Once Scoped Session Key UX (`web/public/`):**
-  1. **1 Signature to Start:** Creates the `1,040`-byte `GameAccount`, funds an ephemeral in-memory `SessionKey` with a tiny `0.001 SOL` gas float, and authorizes move-only delegation.
-  2. **0 Popups During Gameplay (or Autonomous Bot-vs-Bot Demo):** `SessionKey` silently signs every `PlayMove` (`IX_PLAY_MOVE`) or autonomous `AiStep` (`IX_AI_STEP`).
-  3. **Owner-Locked Rent Refund:** On game end, `SessionKey` triggers `CloseGame` (`IX_CLOSE_GAME`), which strictly enforces on-chain that 100% of rent + unused gas returns **only** to `game.owner`.
+  1. **1 Signature to Start:** Creates the `384 KB` `GameAccount`, funds an ephemeral browser `SessionKey` with a small gas float, and delegates move-only permissions.
+  2. **0 Popups During Gameplay (Human vs Bot or Autonomous Bot-vs-Bot):** `SessionKey` silently pipelines `PlayMove`, `SearchStep`, and `AiStep` transactions while streaming live depth, node count, and evaluation telemetry.
+  3. **Owner-Locked 100% Rent Refund:** On game end, `CloseGame` (`IX_CLOSE_GAME`) strictly enforces on-chain that **100%** of PDA rent + unused gas returns **only** to `game.owner`.
 
-## Single-Transaction Elo Gauntlet (160 Games)
+## Multi-Tier On-Chain Effort Level Elo Gauntlet (576 Games vs Stockfish 14.1)
 
-Measured under the exact stateless single-transaction `1.14M–1.31M CU` budget across 10 balanced openings (playing both White and Black):
+Verified across **576 full games** (`144` games per Effort Level across 12 openings as both White and Black) executing the exact on-chain Pinocchio sBPF search & CU budgets against official `Stockfish 14.1` (`UCI_LimitStrength=true`):
 
-| Opponent | W – D – L | Score % | Avg Search Depth | Avg Nodes / Tx |
-| :--- | :---: | :---: | :---: | :---: |
-| Random Legal Mover | `20 - 0 - 0` | **100.0%** | 1.87 + Q | 206.6 |
-| Greedy Material+PST (1-Ply) | `20 - 0 - 0` | **100.0%** | 2.04 + Q | 212.1 |
-| Classical PeSTO Alpha-Beta (3-Ply) | `8 - 5 - 7` | **52.5%** | 1.95 + Q | 214.2 |
-| Stockfish 14.1 (`UCI_Elo 1350`) | `2 - 1 - 17` | **12.5%** | 1.84 + Q | 208.7 |
-| Stockfish 14.1 (`UCI_Elo 1550`) | `2 - 0 - 18` | **10.0%** | 1.77 + Q | 211.3 |
+| Effort Level | On-Chain Compute / Turn | Avg Search Depth | Avg Search Nodes | Match Results vs Stockfish 14.1 `UCI_Elo` | Calibrated Stockfish `UCI_Elo` (95% CI) |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| **⚡ Low (`1 Tx`)** | `1.00 Tx` (~1.16M CUs) | `1.34 + Q` (+ GM Book) | `85.5` | `53.1%` vs SF 1450 (`25W-1D-22L`) | **`1440 ± 69`** |
+| **⚔️ Med (`6 Txs`)** | `5.55 Txs` (~6.6M CUs) | `3.64 + Q` (+ GM Book) | `629.6` | `57.3%` vs SF 1750 (`26W-3D-19L`) · `33.3%` vs SF 1900 | **`1771 ± 63`** |
+| **🔥 High (`24 Txs`)** | `21.98 Txs` (~26M CUs) | `5.97 + Q` (+ GM Book) | `2,465.5` | `65.6%` vs SF 1900 (`29W-5D-14L`) · `54.2%` vs SF 2050 (`21W-10D-17L`) | **`2012 ± 60`** |
+| **👑 Max (`116 Txs` cap)** | `99.33 Txs` (~118M CUs) | `8.74 + Q` (+ GM Book) | `10,097.3` | **`80.2%` vs SF 2050 (`36W-5D-7L`)** · `39.6%` vs SF 2200 (`12W-14D-22L`) · **`42.7%` vs SF 2300 (`16W-9D-23L`)** | **`2216 ± 59`** |
 
-*(~1100–1200 strict FIDE/Stockfish `UCI_Elo` scale; ~1500–1600 casual Chess.com/Lichess rapid/blitz human scale.)*
+*(Strict FIDE / Stockfish `UCI_Elo` scale — corresponds to ~2400–2500+ online rapid/blitz rating on Lichess / Chess.com at Max Effort.)*
 
 ## Live Solana Devnet Addresses
 
 - **Program ID:** `AZDcPd9vMa1WUqTZP6coF9dZDUxizYQhyRNKPFnWMM9Q`
-- **NNUE Weights Account (`197,424` B):** `63qXRzN628eY74DD54gZDYwkkNyX3ETxyjhJ5ekbQJB9`
+- **v2 SCReLU-768 NNUE + GM Opening Book Account (`1,217,072` B):** `E76wsdBckzbTXEYzV3sRYCWk4UxKm9oSRPc4FERNwL3G`
 
 ## Repository Layout
 
 - `program/` — Pinocchio zero-copy sBPF Rust smart contract (`board.rs`, `nnue.rs`, `search.rs`, `lib.rs`)
-- `arena/` — Native legal-position generator & 160-game Stockfish UCI Elo tournament runner
-- `scripts/distill_akimbo_nnue.py` — PyTorch quantization-aware NNUE distillation script
-- `weights/` — Quantized `192.8 KB` NNUE payload (`nnue_768x128_payload.bin`), metadata, and Elo benchmark JSON
-- `client/` — Devnet chunked zero-copy weight uploader & CLI sign-once demo script
-- `web/` — Static Vercel frontend (`web/public/`) & Playwright Devnet video recorder (`record_session.mjs`)
+- `arena/` — Multi-threaded 576-game Stockfish 14.1 `UCI_Elo` tournament runner executing the exact sBPF engine
+- `scripts/` — `pack_screlu768_v2.py` (`u16×4` Biased-SWAR + GM Opening Book packer) & `build_opening_book.py`
+- `weights/` — Opening book binary, metadata (`nnue_v2_meta.json`), and verified 576-game Elo benchmark (`elo_benchmark_v2.json`)
+- `client/` — Resumable HTTP-batched Devnet zero-copy weight uploader (`deploy_weights.mjs`)
+- `web/` — Static Vercel frontend (`web/public/`) with Effort Level selector, Sign-Once SessionKey UX, & autonomous Bot-vs-Bot mode
